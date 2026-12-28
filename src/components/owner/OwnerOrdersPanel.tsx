@@ -14,7 +14,7 @@ import {
   formatDateTime,
   formatMoney,
 } from '../../lib/formatters';
-import { printKotSmart } from '../../lib/printer';
+import { printBillSmart, printKotSmart, printOrderRegisterSmart } from '../../lib/printer';
 
 interface OwnerOrdersPanelProps {
   cafe: Cafe;
@@ -45,8 +45,9 @@ export const OwnerOrdersPanel: React.FC<OwnerOrdersPanelProps> = ({
 }) => {
   const [statusFilter, setStatusFilter] = useState<'All' | OrderStatus>('All');
   const [query, setQuery] = useState('');
-  const [cancelWindow, setCancelWindow] = useState(String(settings.cancellationWindowMinutes || 10));
+  const [cancelWindow, setCancelWindow] = useState(String(settings.cancellationWindowMinutes ?? 10));
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [printingRegister, setPrintingRegister] = useState(false);
   const [optimisticStatuses, setOptimisticStatuses] = useState<Record<string, OrderStatus>>({});
   const sym = settings.currencySymbol || '₹';
 
@@ -138,6 +139,42 @@ export const OwnerOrdersPanel: React.FC<OwnerOrdersPanelProps> = ({
       onToast(err instanceof Error ? err.message : 'Unable to send KOT', 'error');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleReprintBill = async (order: Order) => {
+    setBusyId(order.id);
+    try {
+      const method = await printBillSmart(order, cafe, settings);
+      onToast(
+        method === 'pdf'
+          ? `Opened 58mm thermal bill PDF for ${order.orderNumber}.`
+          : `Reprinted bill ${order.orderNumber} on ${method.toUpperCase()} printer.`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to reprint bill', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handlePrintRegister = async () => {
+    if (sortedOrders.length === 0) {
+      onToast('No orders to print for the current filter.', 'error');
+      return;
+    }
+    setPrintingRegister(true);
+    try {
+      const method = await printOrderRegisterSmart(sortedOrders, cafe, settings, statusFilter);
+      onToast(
+        method === 'pdf'
+          ? `Opened 58mm thermal Business Register PDF (${sortedOrders.length} orders).`
+          : `Printed Business Register (${sortedOrders.length} orders) on ${method.toUpperCase()} printer.`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to print register', 'error');
+    } finally {
+      setPrintingRegister(false);
     }
   };
 
@@ -316,8 +353,19 @@ export const OwnerOrdersPanel: React.FC<OwnerOrdersPanelProps> = ({
                       </button>
                       <button
                         type="button"
+                        disabled={busyId === ord.id}
+                        onClick={() => handleReprintBill(ord)}
+                        aria-label="Reprint Bill"
+                        title="Print bill on 2-inch thermal printer"
+                        className="p-2 rounded-lg border border-[#CFE4D7] bg-[#F3F9F5] text-[#23593D] hover:bg-[#E8F3EC] disabled:opacity-50 cursor-pointer"
+                      >
+                        <Printer className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => downloadOrderBillPdf(ord, cafe, settings)}
                         aria-label="Download Bill PDF"
+                        title="Download Bill PDF"
                         className="p-2 rounded-lg border border-[#E8DFD3] text-[#4A2E1B] hover:bg-[#FAF6F0] cursor-pointer"
                       >
                         <Download className="w-4 h-4" />
@@ -339,11 +387,13 @@ export const OwnerOrdersPanel: React.FC<OwnerOrdersPanelProps> = ({
           </h3>
           <button
             type="button"
-            onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E8DFD3] text-xs font-semibold text-[#4A2E1B] hover:bg-[#FAF6F0] cursor-pointer no-print"
+            disabled={printingRegister || sortedOrders.length === 0}
+            onClick={handlePrintRegister}
+            title="Print business register on connected 2-inch thermal printer (or 58mm PDF fallback)"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E8DFD3] text-xs font-semibold text-[#4A2E1B] hover:bg-[#FAF6F0] disabled:opacity-50 cursor-pointer no-print"
           >
             <Printer className="w-3.5 h-3.5" />
-            Print Register
+            {printingRegister ? 'Printing...' : 'Print Register'}
           </button>
         </div>
 
@@ -403,14 +453,27 @@ export const OwnerOrdersPanel: React.FC<OwnerOrdersPanelProps> = ({
                     {formatMoney(ord.total, sym)}
                   </td>
                   <td className="py-3 px-4 text-right">
-                    <button
-                      type="button"
-                      onClick={() => downloadOrderBillPdf(ord, cafe, settings)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E8DFD3] text-xs font-semibold text-[#4A2E1B] hover:bg-[#FAF6F0] cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Bill PDF
-                    </button>
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busyId === ord.id}
+                        onClick={() => handleReprintBill(ord)}
+                        title="Reprint bill on 2-inch thermal printer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#CFE4D7] bg-[#F3F9F5] text-xs font-semibold text-[#23593D] hover:bg-[#E8F3EC] disabled:opacity-50 cursor-pointer"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        Reprint
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => downloadOrderBillPdf(ord, cafe, settings)}
+                        aria-label="Download Bill PDF"
+                        title="Download Bill PDF"
+                        className="p-1.5 rounded-lg border border-[#E8DFD3] text-[#4A2E1B] hover:bg-[#FAF6F0] cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}

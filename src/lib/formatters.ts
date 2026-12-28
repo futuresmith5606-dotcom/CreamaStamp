@@ -425,6 +425,287 @@ export function printThermalKot(order: Order, cafe: Cafe): void {
   kotDoc.save(`KOT-${order.kotNumber || order.orderNumber}.pdf`);
 }
 
+function formatReceiptMoney(amount: number, sym = '₹'): string {
+  const safeSym = sym === '₹' ? 'Rs.' : sym.replace(/[^\x20-\x7E]/g, '').trim() || 'Rs.';
+  const num = Number.isFinite(amount) ? amount : 0;
+  const formatted = Number.isInteger(num) ? String(num) : num.toFixed(2);
+  return `${safeSym} ${formatted}`;
+}
+
+function sanitizePdfText(value: string): string {
+  return String(value || '')
+    .replace(/₹/g, 'Rs.')
+    .replace(/×/g, 'x')
+    .replace(/·/g, '|')
+    .replace(/[–—]/g, '-')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/[^\x20-\x7E]/g, '');
+}
+
+export function printThermalBill(order: Order, cafe: Cafe, settings?: CafeSettings): void {
+  const sym = settings?.currencySymbol || '₹';
+  // Dynamic paper height so long bills never clip on 2-inch (58mm) rolls
+  const estimatedHeight = Math.max(120, 96 + order.items.length * 8 + (order.specialInstructions ? 12 : 0));
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [58, estimatedHeight] });
+
+  let y = 7;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.text(sanitizePdfText(cafe.name).slice(0, 26), 29, y, { align: 'center', maxWidth: 52 });
+  y += 4.5;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.5);
+  if (cafe.address) {
+    const addrLines = doc.splitTextToSize(sanitizePdfText(cafe.address), 50);
+    doc.text(addrLines, 29, y, { align: 'center' });
+    y += addrLines.length * 3;
+  }
+  if (cafe.phone) {
+    doc.text(`Ph: ${sanitizePdfText(cafe.phone)}`, 29, y, { align: 'center' });
+    y += 3.2;
+  }
+  if (settings?.gstEnabled && settings.gstNumber) {
+    doc.text(`GSTIN: ${sanitizePdfText(settings.gstNumber)}`, 29, y, { align: 'center' });
+    y += 3.2;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.text('TAX INVOICE / BILL', 29, y + 1, { align: 'center' });
+  y += 3;
+  doc.line(3, y, 55, y);
+  y += 3.8;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.text(`Bill: ${sanitizePdfText(order.orderNumber)}`, 3, y);
+  y += 3.4;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.6);
+  doc.text(`Date: ${sanitizePdfText(formatDateTime(order.createdAt))}`, 3, y);
+  y += 3.2;
+  doc.text(
+    `Type: ${sanitizePdfText(order.orderType.replace('_', ' ').toUpperCase())}${order.tableNumber ? ` | T${sanitizePdfText(order.tableNumber)}` : ''}`,
+    3,
+    y
+  );
+  y += 3.2;
+  const guestLabel = `${order.customerName}${order.customerUsername ? ` (@${order.customerUsername})` : ''}`;
+  doc.text(`Guest: ${sanitizePdfText(guestLabel).slice(0, 30)}`, 3, y);
+  y += 2.8;
+  doc.line(3, y, 55, y);
+  y += 3.5;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.8);
+  doc.text('ITEM', 3, y);
+  doc.text('QTY', 36, y, { align: 'right' });
+  doc.text('AMT', 55, y, { align: 'right' });
+  y += 3.4;
+  doc.setFont('helvetica', 'normal');
+
+  for (const item of order.items) {
+    const label = sanitizePdfText(
+      `${item.name}${item.portion ? ` (${item.portion.toUpperCase()})` : ''}`
+    );
+    const wrapped = doc.splitTextToSize(label, 28);
+    doc.text(wrapped[0], 3, y);
+    doc.text(String(item.quantity), 36, y, { align: 'right' });
+    doc.text(formatReceiptMoney(item.lineTotal, sym), 55, y, { align: 'right' });
+    y += 3.4;
+    for (let i = 1; i < wrapped.length; i++) {
+      doc.text(wrapped[i], 3, y);
+      y += 3;
+    }
+    if (item.selectedCustomisations?.length) {
+      doc.setFontSize(5.8);
+      doc.text(
+        sanitizePdfText(item.selectedCustomisations.map((c) => c.optionLabel).join(', ')).slice(0, 32),
+        4,
+        y
+      );
+      doc.setFontSize(6.8);
+      y += 2.8;
+    }
+  }
+
+  doc.line(3, y, 55, y);
+  y += 3.5;
+
+  const row = (label: string, val: string, bold = false) => {
+    doc.setFont('helvetica', bold ? 'bold' : 'normal');
+    doc.setFontSize(bold ? 8.2 : 6.8);
+    doc.text(sanitizePdfText(label), 3, y);
+    doc.text(val, 55, y, { align: 'right' });
+    y += bold ? 4.2 : 3.4;
+  };
+
+  row('Subtotal', formatReceiptMoney(order.subtotal, sym));
+  if (order.discountAmount > 0) {
+    row(
+      `Discount${order.discountCode ? ` (${order.discountCode})` : ''}`,
+      `-${formatReceiptMoney(order.discountAmount, sym)}`
+    );
+  }
+  if (order.taxAmount > 0) {
+    row(
+      settings?.gstEnabled ? `GST (${settings.taxPercent}%)` : 'Taxes',
+      formatReceiptMoney(order.taxAmount, sym)
+    );
+  }
+  if (order.serviceChargeAmount > 0) {
+    row('Service Charge', formatReceiptMoney(order.serviceChargeAmount, sym));
+  }
+  if (order.deliveryFee > 0) {
+    row('Delivery Fee', formatReceiptMoney(order.deliveryFee, sym));
+  }
+
+  doc.line(3, y - 0.8, 55, y - 0.8);
+  y += 2.8;
+  row('TOTAL', formatReceiptMoney(order.total, sym), true);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.5);
+  doc.text(
+    `Payment: ${order.paymentMethod.toUpperCase()} (${order.paymentStatus.toUpperCase()})`,
+    3,
+    y
+  );
+  y += 3.4;
+  if (order.status === 'Cancelled') {
+    doc.setFont('helvetica', 'bold');
+    doc.text('*** CANCELLED ORDER ***', 29, y, { align: 'center' });
+    y += 3.5;
+    doc.setFont('helvetica', 'normal');
+  }
+  y += 2;
+  doc.text('Thank you for visiting!', 29, y, { align: 'center' });
+  y += 3;
+  doc.setFontSize(6);
+  doc.text('Powered by CremaStamp', 29, y, { align: 'center' });
+
+  doc.autoPrint();
+  doc.save(`Bill-${order.orderNumber}.pdf`);
+}
+
+export function printThermalRegisterPdf(
+  orders: Order[],
+  cafe: Cafe,
+  settings?: CafeSettings,
+  filterLabel = 'All'
+): void {
+  const sym = settings?.currencySymbol || '₹';
+  const validOrders = orders.filter((o) => o.status !== 'Cancelled');
+  const cancelledOrders = orders.filter((o) => o.status === 'Cancelled');
+  const completedOrders = orders.filter((o) => o.status === 'Completed');
+  const activeOrders = validOrders.filter((o) => o.status !== 'Completed');
+
+  const grossSales = validOrders.reduce((s, o) => s + (o.total || 0), 0);
+  const paidRevenue = validOrders
+    .filter((o) => o.paymentStatus === 'paid')
+    .reduce((s, o) => s + (o.total || 0), 0);
+  const pendingRevenue = validOrders
+    .filter((o) => o.paymentStatus !== 'paid')
+    .reduce((s, o) => s + (o.total || 0), 0);
+  const totalTax = validOrders.reduce((s, o) => s + (o.taxAmount || 0), 0);
+  const totalDiscount = validOrders.reduce((s, o) => s + (o.discountAmount || 0), 0);
+
+  const byMode = validOrders.reduce<Record<string, number>>((acc, o) => {
+    const key = (o.paymentMethod || 'cash').toUpperCase();
+    acc[key] = (acc[key] || 0) + (o.total || 0);
+    return acc;
+  }, {});
+
+  const listedOrders = orders.slice(0, 60);
+  const estimatedHeight = Math.max(130, 108 + listedOrders.length * 6.5);
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [58, estimatedHeight] });
+
+  let y = 7;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.text(sanitizePdfText(cafe.name).slice(0, 26), 29, y, { align: 'center' });
+  y += 4.2;
+  doc.setFontSize(8);
+  doc.text('BUSINESS REGISTER REPORT', 29, y, { align: 'center' });
+  y += 3.6;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.5);
+  doc.text(`Printed: ${sanitizePdfText(formatDateTime(new Date().toISOString()))}`, 29, y, {
+    align: 'center',
+  });
+  y += 3.2;
+  doc.text(`Filter: ${sanitizePdfText(filterLabel)}`, 29, y, { align: 'center' });
+  y += 2.8;
+  doc.line(3, y, 55, y);
+  y += 3.6;
+
+  const row = (label: string, val: string, bold = false) => {
+    doc.setFont('helvetica', bold ? 'bold' : 'normal');
+    doc.setFontSize(bold ? 7.4 : 6.7);
+    doc.text(sanitizePdfText(label), 3, y);
+    doc.text(val, 55, y, { align: 'right' });
+    y += bold ? 3.8 : 3.3;
+  };
+
+  row('Total Orders', String(orders.length));
+  row('Active Orders', String(activeOrders.length));
+  row('Completed Orders', String(completedOrders.length));
+  row('Cancelled Orders', String(cancelledOrders.length));
+  doc.line(3, y - 0.8, 55, y - 0.8);
+  y += 2.6;
+
+  row('Gross Sales', formatReceiptMoney(grossSales, sym), true);
+  row('Paid Collected', formatReceiptMoney(paidRevenue, sym));
+  row('Pending Dues', formatReceiptMoney(pendingRevenue, sym));
+  if (totalDiscount > 0) row('Total Discounts', formatReceiptMoney(totalDiscount, sym));
+  if (totalTax > 0) row('Total GST / Tax', formatReceiptMoney(totalTax, sym));
+
+  doc.line(3, y - 0.8, 55, y - 0.8);
+  y += 2.6;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.8);
+  doc.text('PAYMENT BREAKDOWN', 3, y);
+  y += 3.4;
+  for (const [mode, amount] of Object.entries(byMode)) {
+    row(mode, formatReceiptMoney(amount, sym));
+  }
+
+  doc.line(3, y - 0.8, 55, y - 0.8);
+  y += 2.6;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.8);
+  doc.text(`ORDERS (${listedOrders.length}${orders.length > 60 ? ` of ${orders.length}` : ''})`, 3, y);
+  y += 3.4;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.1);
+  for (const ord of listedOrders) {
+    const tag = `${ord.orderNumber} ${ord.status.slice(0, 4).toUpperCase()}`;
+    doc.text(sanitizePdfText(tag).slice(0, 24), 3, y);
+    doc.text(formatReceiptMoney(ord.total, sym), 55, y, { align: 'right' });
+    y += 3;
+    doc.setFontSize(5.5);
+    doc.text(
+      sanitizePdfText(
+        `${ord.paymentMethod.toUpperCase()}/${ord.paymentStatus.toUpperCase()}${ord.tableNumber ? ` | T${ord.tableNumber}` : ''}`
+      ),
+      3,
+      y
+    );
+    doc.setFontSize(6.1);
+    y += 3;
+  }
+
+  y += 2;
+  doc.setFontSize(6);
+  doc.text('Powered by CremaStamp', 29, y, { align: 'center' });
+
+  doc.autoPrint();
+  doc.save(`Register-${cafe.id}-${new Date().toISOString().slice(0, 10)}.pdf`);
+}
+
 export function downloadCsvReport(filename: string, headers: string[], rows: (string | number)[][]): void {
   const escape = (val: string | number) => {
     const str = String(val ?? '');

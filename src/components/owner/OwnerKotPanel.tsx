@@ -1,9 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Download, Printer, Settings } from 'lucide-react';
+import { Download, Printer, Receipt, Settings } from 'lucide-react';
 import type { Cafe, CafeSettings, KotStatus, Order } from '../../types/models';
 import { patchDocument } from '../../services/database';
 import { downloadOrderBillPdf, formatDateTime } from '../../lib/formatters';
-import { printKotSmart, subscribePrinterState, type ActivePrinterState } from '../../lib/printer';
+import {
+  printBillSmart,
+  printKotSmart,
+  subscribePrinterState,
+  type ActivePrinterState,
+} from '../../lib/printer';
 
 interface OwnerKotPanelProps {
   cafe: Cafe;
@@ -75,11 +80,34 @@ export const OwnerKotPanel: React.FC<OwnerKotPanelProps> = ({
   };
 
   const handlePrint = async (ord: Order) => {
-    const method = await printKotSmart(ord, cafe, settings.printerMode);
-    if (method === 'pdf') {
-      onToast('Downloaded 58mm thermal KOT PDF.');
-    } else {
-      onToast(`Printed KOT on ${method.toUpperCase()} printer.`);
+    setBusyId(ord.id);
+    try {
+      const method = await printKotSmart(ord, cafe, settings.printerMode);
+      if (method === 'pdf') {
+        onToast('Downloaded 58mm thermal KOT PDF.');
+      } else {
+        onToast(`Printed KOT on ${method.toUpperCase()} printer.`);
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to print KOT', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handlePrintBill = async (ord: Order) => {
+    setBusyId(ord.id);
+    try {
+      const method = await printBillSmart(ord, cafe, settings);
+      if (method === 'pdf') {
+        onToast(`Opened 58mm thermal bill PDF for ${ord.orderNumber}.`);
+      } else {
+        onToast(`Reprinted bill ${ord.orderNumber} on ${method.toUpperCase()} printer.`);
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to reprint bill', 'error');
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -213,12 +241,23 @@ export const OwnerKotPanel: React.FC<OwnerKotPanelProps> = ({
                         )}
                         <button
                           type="button"
+                          disabled={busyId === ord.id}
                           onClick={() => handlePrint(ord)}
                           aria-label="Print thermal KOT"
                           title="Print 58mm Thermal KOT"
-                          className="p-1.5 rounded-lg border border-[#E8DFD3] bg-white text-[#4A2E1B] hover:bg-[#FAF6F0] cursor-pointer"
+                          className="p-1.5 rounded-lg border border-[#E8DFD3] bg-white text-[#4A2E1B] hover:bg-[#FAF6F0] disabled:opacity-50 cursor-pointer"
                         >
                           <Printer className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === ord.id}
+                          onClick={() => handlePrintBill(ord)}
+                          aria-label="Reprint thermal bill"
+                          title="Print 2-inch Thermal Bill"
+                          className="p-1.5 rounded-lg border border-[#CFE4D7] bg-[#F3F9F5] text-[#23593D] hover:bg-[#E8F3EC] disabled:opacity-50 cursor-pointer"
+                        >
+                          <Receipt className="w-3.5 h-3.5" />
                         </button>
                         <button
                           type="button"

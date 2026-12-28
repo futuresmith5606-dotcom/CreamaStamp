@@ -192,6 +192,7 @@ export interface Order {
   inventoryDeducted?: boolean;
   stampRequested?: boolean;
   stampApproved?: boolean;
+  cancelledAt?: string;
   createdAt: string;
   updatedAt: string;
 }

@@ -1,5 +1,10 @@
-import type { Cafe, Order, PrinterMode } from '../types/models';
-import { formatDateTime, printThermalKot } from './formatters';
+import type { Cafe, CafeSettings, Order, PrinterMode } from '../types/models';
+import {
+  formatDateTime,
+  printThermalBill,
+  printThermalKot,
+  printThermalRegisterPdf,
+} from './formatters';
 
 export interface ActivePrinterState {
   connected: boolean;
@@ -327,41 +332,75 @@ export async function disconnectPrinter(): Promise<void> {
   notifyListeners();
 }
 
-function encodeEscPosKot(order: Order, cafe: Cafe): Uint8Array {
+function toAsciiReceiptText(input: string): string {
+  return String(input || '')
+    .replace(/₹/g, 'Rs.')
+    .replace(/×/g, 'x')
+    .replace(/·/g, '|')
+    .replace(/[–—]/g, '-')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/[^\x20-\x7E]/g, '');
+}
+
+function formatPrinterCurrency(amount: number, symbol = '₹'): string {
+  const safeSym = symbol === '₹' ? 'Rs.' : toAsciiReceiptText(symbol).trim() || 'Rs.';
+  const num = Number.isFinite(amount) ? amount : 0;
+  const formatted = Number.isInteger(num) ? String(num) : num.toFixed(2);
+  return `${safeSym}${formatted}`;
+}
+
+function wrapText32(text: string, width = 32): string[] {
+  const clean = toAsciiReceiptText(text).trim();
+  if (!clean) return [];
+  const words = clean.split(/\s+/);
+  const out: string[] = [];
+  let line = '';
+  for (const word of words) {
+    if (!line) {
+      if (word.length <= width) {
+        line = word;
+      } else {
+        for (let i = 0; i < word.length; i += width) {
+          out.push(word.slice(i, i + width));
+        }
+      }
+    } else if (line.length + 1 + word.length <= width) {
+      line += ` ${word}`;
+    } else {
+      out.push(line);
+      if (word.length <= width) {
+        line = word;
+      } else {
+        for (let i = 0; i < word.length; i += width) {
+          out.push(word.slice(i, i + width));
+        }
+        line = '';
+      }
+    }
+  }
+  if (line) out.push(line);
+  return out;
+}
+
+function formatRow32(left: string, right: string): string {
+  const r = toAsciiReceiptText(right);
+  const maxLeft = Math.max(4, 32 - r.length - 1);
+  const l = toAsciiReceiptText(left).slice(0, maxLeft);
+  const gap = Math.max(1, 32 - l.length - r.length);
+  return `${l}${' '.repeat(gap)}${r}`;
+}
+
+function center32(text: string): string {
+  const clean = toAsciiReceiptText(text).slice(0, 32);
+  const pad = Math.max(0, Math.floor((32 - clean.length) / 2));
+  return `${' '.repeat(pad)}${clean}`;
+}
+
+function buildEscPosPacket(lines: string[]): Uint8Array {
   const encoder = new TextEncoder();
-  const lines: string[] = [
-    '================================',
-    cafe.name.toUpperCase().slice(0, 32),
-    'KITCHEN ORDER TICKET',
-    '--------------------------------',
-    `KOT: ${order.kotNumber || order.orderNumber}`,
-    `Order: ${order.orderNumber}`,
-    `Time: ${formatDateTime(order.createdAt)}`,
-    `Type: ${order.orderType.replace('_', ' ').toUpperCase()}${order.tableNumber ? ` | TABLE ${order.tableNumber}` : ''}`,
-    `Guest: @${order.customerUsername || order.customerName}`,
-    '--------------------------------',
-  ];
-
-  for (const item of order.items) {
-    const portion = item.portion ? ` (${item.portion.toUpperCase()})` : '';
-    lines.push(`${item.quantity}x ${item.name}${portion}`);
-    if (item.selectedCustomisations?.length) {
-      lines.push(`   ${item.selectedCustomisations.map((c) => c.optionLabel).join(', ')}`);
-    }
-    if (item.specialInstructions) {
-      lines.push(`   Note: ${item.specialInstructions}`);
-    }
-  }
-
-  if (order.specialInstructions) {
-    lines.push('--------------------------------');
-    lines.push(`Order Note: ${order.specialInstructions}`);
-  }
-  lines.push('================================');
-  lines.push('\n\n\n');
-
   const init = new Uint8Array([0x1b, 0x40]); // ESC @ initialize
-  const body = encoder.encode(lines.join('\n'));
+  const body = encoder.encode(`${lines.map((l) => toAsciiReceiptText(l)).join('\n')}\n\n\n\n`);
   const cut = new Uint8Array([0x1d, 0x56, 0x41, 0x03]); // GS V partial cut
 
   const full = new Uint8Array(init.length + body.length + cut.length);
@@ -371,33 +410,294 @@ function encodeEscPosKot(order: Order, cafe: Cafe): Uint8Array {
   return full;
 }
 
+function encodeEscPosKot(order: Order, cafe: Cafe): Uint8Array {
+  const lines: string[] = [
+    '================================',
+    center32(cafe.name.toUpperCase()),
+    center32('KITCHEN ORDER TICKET'),
+    '--------------------------------',
+    `KOT: ${order.kotNumber || order.orderNumber}`,
+    `Order: ${order.orderNumber}`,
+    `Time: ${formatDateTime(order.createdAt)}`,
+    `Type: ${order.orderType.replace('_', ' ').toUpperCase()}${order.tableNumber ? ` | T${order.tableNumber}` : ''}`,
+    `Guest: ${order.customerUsername ? `@${order.customerUsername}` : order.customerName}`,
+    '--------------------------------',
+  ];
+
+  for (const item of order.items) {
+    const portion = item.portion ? ` (${item.portion.toUpperCase()})` : '';
+    lines.push(...wrapText32(`${item.quantity}x ${item.name}${portion}`));
+    if (item.selectedCustomisations?.length) {
+      lines.push(
+        ...wrapText32(`  ${item.selectedCustomisations.map((c) => c.optionLabel).join(', ')}`)
+      );
+    }
+    if (item.specialInstructions) {
+      lines.push(...wrapText32(`  Note: ${item.specialInstructions}`));
+    }
+  }
+
+  if (order.specialInstructions) {
+    lines.push('--------------------------------');
+    lines.push(...wrapText32(`Order Note: ${order.specialInstructions}`));
+  }
+  lines.push('================================');
+
+  return buildEscPosPacket(lines);
+}
+
+function encodeEscPosBill(order: Order, cafe: Cafe, settings?: CafeSettings): Uint8Array {
+  const sym = settings?.currencySymbol || '₹';
+  const lines: string[] = [
+    '================================',
+    center32(cafe.name.toUpperCase()),
+  ];
+
+  if (cafe.address) {
+    for (const addr of wrapText32(cafe.address)) {
+      lines.push(center32(addr));
+    }
+  }
+  if (cafe.phone) {
+    lines.push(center32(`Ph: ${cafe.phone}`));
+  }
+  if (settings?.gstEnabled && settings.gstNumber) {
+    lines.push(center32(`GSTIN: ${settings.gstNumber}`));
+  }
+
+  lines.push(center32('TAX INVOICE / BILL'));
+  lines.push('--------------------------------');
+  lines.push(`Bill: ${order.orderNumber}`);
+  lines.push(`Date: ${formatDateTime(order.createdAt)}`);
+  lines.push(
+    `Type: ${order.orderType.replace('_', ' ').toUpperCase()}${order.tableNumber ? ` | T${order.tableNumber}` : ''}`
+  );
+  const guestLabel = order.customerUsername
+    ? `${order.customerName} (@${order.customerUsername})`
+    : order.customerName;
+  lines.push(...wrapText32(`Guest: ${guestLabel}`));
+  lines.push('--------------------------------');
+  lines.push(formatRow32('ITEM x QTY', 'AMT'));
+  lines.push('--------------------------------');
+
+  for (const item of order.items) {
+    const portion = item.portion ? ` (${item.portion.toUpperCase()})` : '';
+    const amountStr = formatPrinterCurrency(item.lineTotal, sym);
+    const label = `${item.name}${portion} x${item.quantity}`;
+    const maxFirst = Math.max(8, 32 - amountStr.length - 1);
+    if (toAsciiReceiptText(label).length <= maxFirst) {
+      lines.push(formatRow32(label, amountStr));
+    } else {
+      const wrapped = wrapText32(label, 32);
+      lines.push(...wrapped.slice(0, -1));
+      lines.push(formatRow32(wrapped[wrapped.length - 1], amountStr));
+    }
+    if (item.selectedCustomisations?.length) {
+      lines.push(
+        ...wrapText32(`  ${item.selectedCustomisations.map((c) => c.optionLabel).join(', ')}`)
+      );
+    }
+  }
+
+  lines.push('--------------------------------');
+  lines.push(formatRow32('Subtotal', formatPrinterCurrency(order.subtotal, sym)));
+  if (order.discountAmount > 0) {
+    lines.push(
+      formatRow32(
+        `Discount${order.discountCode ? ` (${order.discountCode})` : ''}`,
+        `-${formatPrinterCurrency(order.discountAmount, sym)}`
+      )
+    );
+  }
+  if (order.taxAmount > 0) {
+    lines.push(
+      formatRow32(
+        settings?.gstEnabled ? `GST (${settings.taxPercent}%)` : 'Taxes',
+        formatPrinterCurrency(order.taxAmount, sym)
+      )
+    );
+  }
+  if (order.serviceChargeAmount > 0) {
+    lines.push(formatRow32('Service Charge', formatPrinterCurrency(order.serviceChargeAmount, sym)));
+  }
+  if (order.deliveryFee > 0) {
+    lines.push(formatRow32('Delivery Fee', formatPrinterCurrency(order.deliveryFee, sym)));
+  }
+  lines.push('================================');
+  lines.push(formatRow32('TOTAL', formatPrinterCurrency(order.total, sym)));
+  lines.push('================================');
+  lines.push(
+    formatRow32('Payment', `${order.paymentMethod.toUpperCase()} (${order.paymentStatus.toUpperCase()})`)
+  );
+  if (order.status === 'Cancelled') {
+    lines.push(center32('*** CANCELLED ORDER ***'));
+  }
+  lines.push('--------------------------------');
+  lines.push(center32('Thank you for visiting!'));
+  lines.push(center32('Powered by CremaStamp'));
+
+  return buildEscPosPacket(lines);
+}
+
+function encodeEscPosRegister(
+  orders: Order[],
+  cafe: Cafe,
+  settings?: CafeSettings,
+  filterLabel = 'All'
+): Uint8Array {
+  const sym = settings?.currencySymbol || '₹';
+  const validOrders = orders.filter((o) => o.status !== 'Cancelled');
+  const cancelledOrders = orders.filter((o) => o.status === 'Cancelled');
+  const completedOrders = orders.filter((o) => o.status === 'Completed');
+  const activeOrders = validOrders.filter((o) => o.status !== 'Completed');
+
+  const grossSales = validOrders.reduce((s, o) => s + (o.total || 0), 0);
+  const paidRevenue = validOrders
+    .filter((o) => o.paymentStatus === 'paid')
+    .reduce((s, o) => s + (o.total || 0), 0);
+  const pendingRevenue = validOrders
+    .filter((o) => o.paymentStatus !== 'paid')
+    .reduce((s, o) => s + (o.total || 0), 0);
+  const totalTax = validOrders.reduce((s, o) => s + (o.taxAmount || 0), 0);
+  const totalDiscount = validOrders.reduce((s, o) => s + (o.discountAmount || 0), 0);
+
+  const byMode = validOrders.reduce<Record<string, number>>((acc, o) => {
+    const key = (o.paymentMethod || 'cash').toUpperCase();
+    acc[key] = (acc[key] || 0) + (o.total || 0);
+    return acc;
+  }, {});
+
+  const lines: string[] = [
+    '================================',
+    center32(cafe.name.toUpperCase()),
+    center32('BUSINESS REGISTER REPORT'),
+    '--------------------------------',
+    `Printed: ${formatDateTime(new Date().toISOString())}`,
+    `Filter: ${filterLabel}`,
+    '--------------------------------',
+    formatRow32('Total Orders', String(orders.length)),
+    formatRow32('Active Orders', String(activeOrders.length)),
+    formatRow32('Completed Orders', String(completedOrders.length)),
+    formatRow32('Cancelled Orders', String(cancelledOrders.length)),
+    '--------------------------------',
+    formatRow32('GROSS SALES', formatPrinterCurrency(grossSales, sym)),
+    formatRow32('Paid Collected', formatPrinterCurrency(paidRevenue, sym)),
+    formatRow32('Pending Dues', formatPrinterCurrency(pendingRevenue, sym)),
+  ];
+
+  if (totalDiscount > 0) {
+    lines.push(formatRow32('Discounts', formatPrinterCurrency(totalDiscount, sym)));
+  }
+  if (totalTax > 0) {
+    lines.push(formatRow32('GST / Taxes', formatPrinterCurrency(totalTax, sym)));
+  }
+
+  lines.push('--------------------------------');
+  lines.push('PAYMENT BREAKDOWN');
+  for (const [mode, amount] of Object.entries(byMode)) {
+    lines.push(formatRow32(mode, formatPrinterCurrency(amount, sym)));
+  }
+
+  const listed = orders.slice(0, 60);
+  lines.push('--------------------------------');
+  lines.push(
+    `ORDERS (${listed.length}${orders.length > 60 ? ` of ${orders.length}` : ''})`
+  );
+  lines.push('--------------------------------');
+  for (const ord of listed) {
+    lines.push(
+      formatRow32(
+        `${ord.orderNumber} ${ord.status.slice(0, 4).toUpperCase()}`,
+        formatPrinterCurrency(ord.total, sym)
+      )
+    );
+    lines.push(
+      `${ord.paymentMethod.toUpperCase()}/${ord.paymentStatus.toUpperCase()}${ord.tableNumber ? ` | T${ord.tableNumber}` : ''} | ${toAsciiReceiptText(ord.customerName).slice(0, 14)}`
+    );
+  }
+
+  lines.push('================================');
+  lines.push(center32('Powered by CremaStamp'));
+
+  return buildEscPosPacket(lines);
+}
+
+async function sendBytesToConnectedPrinter(
+  bytes: Uint8Array,
+  configuredMode: PrinterMode = 'none'
+): Promise<'bluetooth' | 'usb' | null> {
+  const tryBt = async (): Promise<'bluetooth' | null> => {
+    if (!(btDevice?.gatt?.connected && btCharacteristic)) return null;
+    // BLE writes must be chunked (~100 bytes) for universal 2-inch thermal printer compatibility
+    const chunkSize = 100;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const slice = bytes.slice(i, i + chunkSize);
+      if (
+        btCharacteristic.properties?.writeWithoutResponse &&
+        btCharacteristic.writeValueWithoutResponse
+      ) {
+        await btCharacteristic.writeValueWithoutResponse(slice);
+      } else {
+        await btCharacteristic.writeValue(slice);
+      }
+      if (i + chunkSize < bytes.length && bytes.length > chunkSize) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+    }
+    return 'bluetooth';
+  };
+
+  const tryUsb = async (): Promise<'usb' | null> => {
+    if (!(usbDevice?.opened && usbEndpointNumber !== null)) return null;
+    await usbDevice.transferOut(usbEndpointNumber, new Uint8Array(bytes));
+    return 'usb';
+  };
+
+  if (configuredMode === 'usb') {
+    return (await tryUsb()) || (await tryBt());
+  }
+  return (await tryBt()) || (await tryUsb());
+}
+
 export async function printKotSmart(
   order: Order,
   cafe: Cafe,
   configuredMode: PrinterMode = 'none'
 ): Promise<'bluetooth' | 'usb' | 'pdf'> {
   const bytes = encodeEscPosKot(order, cafe);
-
-  if (configuredMode !== 'none' && btDevice?.gatt?.connected && btCharacteristic) {
-    // BLE writes must be chunked (~100 bytes) for universal thermal printer compatibility
-    const chunkSize = 100;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      const slice = bytes.slice(i, i + chunkSize);
-      if (btCharacteristic.properties?.writeWithoutResponse && btCharacteristic.writeValueWithoutResponse) {
-        await btCharacteristic.writeValueWithoutResponse(slice);
-      } else {
-        await btCharacteristic.writeValue(slice);
-      }
-    }
-    return 'bluetooth';
-  }
-
-  if (configuredMode !== 'none' && usbDevice?.opened && usbEndpointNumber !== null) {
-    await usbDevice.transferOut(usbEndpointNumber, new Uint8Array(bytes));
-    return 'usb';
-  }
+  const hw = await sendBytesToConnectedPrinter(bytes, configuredMode);
+  if (hw) return hw;
 
   // Fallback: instant 58mm thermal PDF preview/print dialog
   printThermalKot(order, cafe);
+  return 'pdf';
+}
+
+export async function printBillSmart(
+  order: Order,
+  cafe: Cafe,
+  settings?: CafeSettings
+): Promise<'bluetooth' | 'usb' | 'pdf'> {
+  const bytes = encodeEscPosBill(order, cafe, settings);
+  const hw = await sendBytesToConnectedPrinter(bytes, settings?.printerMode || 'none');
+  if (hw) return hw;
+
+  // Fallback: instant 58mm thermal bill PDF preview/print dialog
+  printThermalBill(order, cafe, settings);
+  return 'pdf';
+}
+
+export async function printOrderRegisterSmart(
+  orders: Order[],
+  cafe: Cafe,
+  settings?: CafeSettings,
+  filterLabel = 'All'
+): Promise<'bluetooth' | 'usb' | 'pdf'> {
+  const bytes = encodeEscPosRegister(orders, cafe, settings, filterLabel);
+  const hw = await sendBytesToConnectedPrinter(bytes, settings?.printerMode || 'none');
+  if (hw) return hw;
+
+  // Fallback: instant 58mm thermal register PDF preview/print dialog
+  printThermalRegisterPdf(orders, cafe, settings, filterLabel);
   return 'pdf';
 }

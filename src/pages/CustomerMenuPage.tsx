@@ -275,13 +275,17 @@ export const CustomerMenuPage: React.FC = () => {
     const next = current.includes(cafeId)
       ? current.filter((id) => id !== cafeId)
       : [...current, cafeId];
-    const updated = await patchDocument('customers', customerProfile.id, {
-      savedCafeIds: next,
-    });
-    setCustomerSession(updated);
-    showToast(
-      next.includes(cafeId) ? `Saved ${cafe?.name}` : `Removed ${cafe?.name} from saved cafes`
-    );
+    try {
+      const updated = await patchDocument('customers', customerProfile.id, {
+        savedCafeIds: next,
+      });
+      setCustomerSession(updated);
+      showToast(
+        next.includes(cafeId) ? `Saved ${cafe?.name}` : `Removed ${cafe?.name} from saved cafes`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update saved cafes.', 'error');
+    }
   };
 
   const handleQuickAdd = (dish: MenuItem) => {
@@ -824,7 +828,15 @@ export const CustomerMenuPage: React.FC = () => {
             customerProfile={customerProfile}
             onCustomerCreated={(profile) => setCustomerSession(profile)}
             activeTrackedOrder={activeTrackedOrder}
-            onOrderPlaced={(created) => setTrackedOrderId(created.id)}
+            onOrderPlaced={(created) => {
+              setOrders((prev) =>
+                prev.some((o) => o.id === created.id) ? prev : [created, ...prev]
+              );
+              setTrackedOrderId(created.id);
+            }}
+            onOrderUpdated={(updated) => {
+              setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
+            }}
             onToast={(m, t) => showToast(m, t)}
           />
 
@@ -845,6 +857,9 @@ export const CustomerMenuPage: React.FC = () => {
             onTrackOrder={(ord) => {
               setTrackedOrderId(ord.id);
               setCartDrawerOpen(true);
+            }}
+            onOrderUpdated={(updated) => {
+              setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
             }}
             onToast={(m, t) => showToast(m, t)}
           />

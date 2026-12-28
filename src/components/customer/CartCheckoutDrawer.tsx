@@ -25,12 +25,12 @@ import type {
   PaymentMethod,
 } from '../../types/models';
 import {
+  cancelOrderByCustomer,
   findOrCreateCustomerByUsername,
   isValidUsernameWithDigits,
   lookupCustomerByUsername,
   normalizeUsername,
   placeCustomerOrder,
-  updateOrderStatus,
 } from '../../services/database';
 import { downloadOrderBillPdf, formatDateTime, formatMoney } from '../../lib/formatters';
 import { VegIndicator } from '../common/VegIndicator';
@@ -47,6 +47,7 @@ interface CartCheckoutDrawerProps {
   onCustomerCreated: (profile: CustomerProfile) => void;
   activeTrackedOrder: Order | null;
   onOrderPlaced: (order: Order) => void;
+  onOrderUpdated?: (order: Order) => void;
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -64,6 +65,7 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
   onCustomerCreated,
   activeTrackedOrder,
   onOrderPlaced,
+  onOrderUpdated,
   onToast,
 }) => {
   const [viewMode, setViewMode] = useState<'cart' | 'tracking'>(
@@ -80,6 +82,8 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
   // Record-only payment mode (no in-app payment!)
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('upi');
   const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
 
   const sym = settings.currencySymbol || '₹';
   const minForStamp = settings.minPurchaseForStamp || 0;
@@ -96,6 +100,10 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
     if (cart.length > 0) setViewMode('cart');
     else if (activeTrackedOrder) setViewMode('tracking');
   }, [cart.length, activeTrackedOrder]);
+
+  React.useEffect(() => {
+    setConfirmingCancel(false);
+  }, [activeTrackedOrder?.id]);
 
   // Automatic recognition of returning customer by username
   const handleUsernameBlur = async () => {
@@ -245,19 +253,36 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
     }
   };
 
-  const canCancelTrackedOrder = (order: Order): boolean => {
-    if (order.status === 'Completed' || order.status === 'Cancelled') return false;
-    const elapsedMin = (Date.now() - new Date(order.createdAt).getTime()) / 60000;
-    return elapsedMin <= (settings.cancellationWindowMinutes || 10);
+  const getRemainingCancelMinutes = (order: Order): number => {
+    if (order.status === 'Completed' || order.status === 'Cancelled') return 0;
+    const windowMins = settings.cancellationWindowMinutes ?? 10;
+    if (windowMins <= 0) return 0;
+    const createdMs = new Date(order.createdAt).getTime();
+    if (!Number.isFinite(createdMs)) return 0;
+    const elapsedMin = (Date.now() - createdMs) / 60000;
+    return Math.max(0, windowMins - elapsedMin);
   };
 
+  const canCancelTrackedOrder = (order: Order): boolean =>
+    getRemainingCancelMinutes(order) > 0;
+
   const handleCancelOrder = async () => {
-    if (!activeTrackedOrder) return;
+    if (!activeTrackedOrder || cancelling) return;
+    if (!canCancelTrackedOrder(activeTrackedOrder)) {
+      setConfirmingCancel(false);
+      onToast('The cancellation window for this order has expired.', 'error');
+      return;
+    }
+    setCancelling(true);
     try {
-      await updateOrderStatus(activeTrackedOrder, 'Cancelled');
+      const updated = await cancelOrderByCustomer(activeTrackedOrder);
+      onOrderUpdated?.(updated);
+      setConfirmingCancel(false);
       onToast(`Order ${activeTrackedOrder.orderNumber} cancelled.`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to cancel order.', 'error');
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -449,17 +474,43 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
                     <Download className="w-3.5 h-3.5" />
                     Download Bill PDF
                   </button>
-                  {canCancelTrackedOrder(activeTrackedOrder) && (
+                  {canCancelTrackedOrder(activeTrackedOrder) && !confirmingCancel && (
                     <button
                       type="button"
-                      onClick={handleCancelOrder}
-                      className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg border border-[#E7B8B2] text-xs font-semibold text-[#9B3426] hover:bg-[#FFF5F5] cursor-pointer"
+                      disabled={cancelling}
+                      onClick={() => setConfirmingCancel(true)}
+                      className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg border border-[#E7B8B2] text-xs font-semibold text-[#9B3426] hover:bg-[#FFF5F5] disabled:opacity-60 cursor-pointer"
                     >
                       <Clock className="w-3.5 h-3.5" />
-                      Cancel Order
+                      Cancel Order ({Math.ceil(getRemainingCancelMinutes(activeTrackedOrder))}m left)
                     </button>
                   )}
                 </div>
+                {canCancelTrackedOrder(activeTrackedOrder) && confirmingCancel && (
+                  <div className="mt-2 rounded-xl bg-[#FFF5F5] border border-[#E7B8B2] p-3 flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-medium text-[#7D2419]">
+                      Cancel order {activeTrackedOrder.orderNumber}?
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={cancelling}
+                        onClick={() => setConfirmingCancel(false)}
+                        className="px-3 py-1.5 rounded-lg border border-[#E8DFD3] bg-white text-xs font-semibold text-[#4A2E1B] cursor-pointer"
+                      >
+                        Keep Order
+                      </button>
+                      <button
+                        type="button"
+                        disabled={cancelling}
+                        onClick={handleCancelOrder}
+                        className="px-3 py-1.5 rounded-lg bg-[#9B3426] text-white text-xs font-semibold hover:bg-[#7D2419] disabled:opacity-60 cursor-pointer"
+                      >
+                        {cancelling ? 'Cancelling...' : 'Yes, Cancel'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           ) : cart.length === 0 ? (

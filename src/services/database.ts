@@ -1026,6 +1026,39 @@ export async function placeCustomerOrder(
   return order;
 }
 
+// Customer-safe order cancellation: strictly updates ONLY ['status', 'cancelledAt', 'updatedAt']
+// so Firestore security rules allow guest/customer cancellation without modifying payment or other fields.
+export async function cancelOrderByCustomer(order: Order): Promise<Order> {
+  await ensureFirebaseRuntimeReady();
+  const now = new Date().toISOString();
+  const cancelPayload = {
+    status: 'Cancelled' as const,
+    cancelledAt: now,
+    updatedAt: now,
+  };
+
+  const db = getFirestoreDb();
+  if (isFirebaseReady() && db) {
+    try {
+      await updateDoc(doc(db, 'orders', order.id), cancelPayload);
+      return { ...order, ...cancelPayload };
+    } catch (err) {
+      throw formatFirebaseError(err, 'Unable to cancel order');
+    }
+  }
+
+  const res = await fetch(`/api/db/orders/${encodeURIComponent(order.id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(cancelPayload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Cancel failed' }));
+    throw new Error(err.error || 'Unable to cancel order.');
+  }
+  return { ...order, ...cancelPayload };
+}
+
 // Update Order Status + Auto Inventory Deduction + Automatic Loyalty Stamp Credit on Approval
 export async function updateOrderStatus(
   order: Order,

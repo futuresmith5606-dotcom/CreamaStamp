@@ -31,7 +31,7 @@ import {
   formatDateTime,
   formatMoney,
 } from '../../lib/formatters';
-import { printKotSmart } from '../../lib/printer';
+import { printBillSmart, printKotSmart } from '../../lib/printer';
 import { VegIndicator } from '../common/VegIndicator';
 
 interface OwnerPosPanelProps {
@@ -68,6 +68,7 @@ export const OwnerPosPanel: React.FC<OwnerPosPanelProps> = ({
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>('paid');
   const [orderNote, setOrderNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [printingId, setPrintingId] = useState<string | null>(null);
   const [lastCreated, setLastCreated] = useState<Order | null>(null);
 
   const visibleDishes = useMemo(() => {
@@ -230,15 +231,63 @@ export const OwnerPosPanel: React.FC<OwnerPosPanelProps> = ({
       setTableNumber('');
       setUsername('');
       setCustomerName('Walk-in Guest');
-      onToast(
-        sendKot
-          ? `POS Bill ${created.orderNumber} created & sent to Kitchen (${created.kotNumber}).`
-          : `POS Bill ${created.orderNumber} created (${formatMoney(created.total, sym)}).`
-      );
+
+      try {
+        const billMethod = await printBillSmart(created, cafe, settings);
+        let kotNote = '';
+        if (sendKot) {
+          if (billMethod !== 'pdf') {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+          }
+          const kotMethod = await printKotSmart(created, cafe, settings.printerMode);
+          kotNote = ` & KOT ${created.kotNumber} sent (${kotMethod === 'pdf' ? '58mm PDF' : kotMethod.toUpperCase()})`;
+        }
+        const billLabel = billMethod === 'pdf' ? '58mm Bill PDF' : `${billMethod.toUpperCase()} printer`;
+        onToast(
+          `POS Bill ${created.orderNumber} saved (${formatMoney(created.total, sym)}) · Printed via ${billLabel}${kotNote}.`
+        );
+      } catch (printErr) {
+        onToast(
+          `Bill ${created.orderNumber} saved, but printing failed (${printErr instanceof Error ? printErr.message : 'printer error'}). Tap Reprint Bill.`,
+          'error'
+        );
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to create POS bill', 'error');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleReprintBill = async (ord: Order) => {
+    setPrintingId(ord.id);
+    try {
+      const method = await printBillSmart(ord, cafe, settings);
+      onToast(
+        method === 'pdf'
+          ? `Opened 58mm thermal bill PDF for ${ord.orderNumber}.`
+          : `Reprinted bill ${ord.orderNumber} on ${method.toUpperCase()} printer.`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to reprint bill', 'error');
+    } finally {
+      setPrintingId(null);
+    }
+  };
+
+  const handleReprintKot = async (ord: Order) => {
+    setPrintingId(ord.id);
+    try {
+      const method = await printKotSmart(ord, cafe, settings.printerMode);
+      onToast(
+        method === 'pdf'
+          ? `Opened 58mm thermal KOT PDF for ${ord.kotNumber || ord.orderNumber}.`
+          : `Reprinted KOT ${ord.kotNumber || ord.orderNumber} on ${method.toUpperCase()} printer.`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to print KOT', 'error');
+    } finally {
+      setPrintingId(null);
     }
   };
 
@@ -258,7 +307,16 @@ export const OwnerPosPanel: React.FC<OwnerPosPanelProps> = ({
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={printingId === lastCreated.id}
+              onClick={() => handleReprintBill(lastCreated)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#4A2E1B] text-[#FAF6F0] text-xs font-semibold hover:bg-[#2C1E16] disabled:opacity-50 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Print Bill
+            </button>
             <button
               type="button"
               onClick={() => downloadOrderBillPdf(lastCreated, cafe, settings)}
@@ -269,8 +327,9 @@ export const OwnerPosPanel: React.FC<OwnerPosPanelProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => printKotSmart(lastCreated, cafe, settings.printerMode)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2E6F4E] text-white text-xs font-semibold hover:bg-[#23593D] cursor-pointer"
+              disabled={printingId === lastCreated.id}
+              onClick={() => handleReprintKot(lastCreated)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2E6F4E] text-white text-xs font-semibold hover:bg-[#23593D] disabled:opacity-50 cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" />
               Print KOT
@@ -602,19 +661,21 @@ export const OwnerPosPanel: React.FC<OwnerPosPanelProps> = ({
               type="button"
               disabled={submitting || cart.length === 0}
               onClick={() => handleCreateBill(true)}
+              title="Save order, print bill, and send KOT to kitchen"
               className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#2E6F4E] text-white text-xs font-semibold hover:bg-[#23593D] disabled:opacity-50 cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" />
-              Bill & Send KOT
+              {submitting ? 'Saving & Printing...' : 'Print Bill & Send KOT'}
             </button>
             <button
               type="button"
               disabled={submitting || cart.length === 0}
               onClick={() => handleCreateBill(false)}
+              title="Save, settle, and print bill without sending KOT"
               className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#4A2E1B] text-[#FAF6F0] text-xs font-semibold hover:bg-[#2C1E16] disabled:opacity-50 cursor-pointer"
             >
               <CheckCircle2 className="w-3.5 h-3.5" />
-              Settle Bill Only
+              {submitting ? 'Saving & Printing...' : 'Settle Bill Only'}
             </button>
           </div>
         </div>
@@ -668,17 +729,31 @@ export const OwnerPosPanel: React.FC<OwnerPosPanelProps> = ({
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => printKotSmart(ord, cafe, settings.printerMode)}
-                          className="px-2 py-1 rounded border border-[#E8DFD3] text-[11px] font-semibold text-[#4A2E1B] hover:bg-[#FAF6F0] cursor-pointer"
+                          disabled={printingId === ord.id}
+                          onClick={() => handleReprintKot(ord)}
+                          title="Reprint KOT"
+                          className="px-2 py-1 rounded border border-[#E8DFD3] text-[11px] font-semibold text-[#4A2E1B] hover:bg-[#FAF6F0] disabled:opacity-50 cursor-pointer"
                         >
                           KOT
                         </button>
                         <button
                           type="button"
-                          onClick={() => downloadOrderBillPdf(ord, cafe, settings)}
-                          className="px-2 py-1 rounded border border-[#E8DFD3] text-[11px] font-semibold text-[#2E6F4E] hover:bg-[#F3F9F5] cursor-pointer"
+                          disabled={printingId === ord.id}
+                          onClick={() => handleReprintBill(ord)}
+                          title="Reprint bill on 2-inch thermal printer"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#CFE4D7] bg-[#F3F9F5] text-[11px] font-semibold text-[#23593D] hover:bg-[#E8F3EC] disabled:opacity-50 cursor-pointer"
                         >
+                          <Printer className="w-3 h-3" />
                           Bill
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => downloadOrderBillPdf(ord, cafe, settings)}
+                          aria-label="Download Bill PDF"
+                          title="Download Bill PDF"
+                          className="p-1 rounded border border-[#E8DFD3] text-[#4A2E1B] hover:bg-[#FAF6F0] cursor-pointer"
+                        >
+                          <Download className="w-3 h-3" />
                         </button>
                       </div>
                     </td>

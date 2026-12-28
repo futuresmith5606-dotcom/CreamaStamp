@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import {
   Award,
   Bookmark,
+  Clock,
   Coffee,
   Download,
   Gift,
@@ -23,6 +24,7 @@ import type {
   StampRequest,
 } from '../../types/models';
 import {
+  cancelOrderByCustomer,
   findOrCreateCustomerByUsername,
   isValidUsernameWithDigits,
   normalizeUsername,
@@ -45,6 +47,7 @@ interface CustomerLoyaltyDrawerProps {
   orders: Order[];
   stampRequests: StampRequest[];
   onTrackOrder: (order: Order) => void;
+  onOrderUpdated?: (order: Order) => void;
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -63,6 +66,7 @@ export const CustomerLoyaltyDrawer: React.FC<CustomerLoyaltyDrawerProps> = ({
   orders,
   stampRequests,
   onTrackOrder,
+  onOrderUpdated,
   onToast,
 }) => {
   const [tab, setTab] = useState<'card' | 'orders' | 'rewards' | 'saved'>('card');
@@ -70,8 +74,34 @@ export const CustomerLoyaltyDrawer: React.FC<CustomerLoyaltyDrawerProps> = ({
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [requestingGiftId, setRequestingGiftId] = useState<string | null>(null);
+  const [confirmCancelOrderId, setConfirmCancelOrderId] = useState<string | null>(null);
+  const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(null);
 
   if (!open) return null;
+
+  const getRemainingCancelMinutes = (ord: Order): number => {
+    if (ord.status === 'Completed' || ord.status === 'Cancelled') return 0;
+    const windowMins = settings.cancellationWindowMinutes ?? 10;
+    if (windowMins <= 0) return 0;
+    const createdMs = new Date(ord.createdAt).getTime();
+    if (!Number.isFinite(createdMs)) return 0;
+    return Math.max(0, windowMins - (Date.now() - createdMs) / 60000);
+  };
+
+  const handleCancelHistoryOrder = async (ord: Order) => {
+    if (cancellingOrderId) return;
+    setCancellingOrderId(ord.id);
+    try {
+      const updated = await cancelOrderByCustomer(ord);
+      onOrderUpdated?.(updated);
+      setConfirmCancelOrderId(null);
+      onToast(`Order ${ord.orderNumber} cancelled.`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to cancel order.', 'error');
+    } finally {
+      setCancellingOrderId(null);
+    }
+  };
 
   const sym = settings.currencySymbol || '₹';
   const requiredStamps = settings.stampsRequiredForReward || 5;
@@ -440,6 +470,16 @@ export const CustomerLoyaltyDrawer: React.FC<CustomerLoyaltyDrawerProps> = ({
                               <Download className="w-3.5 h-3.5" />
                               Bill
                             </button>
+                            {getRemainingCancelMinutes(ord) > 0 && confirmCancelOrderId !== ord.id && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmCancelOrderId(ord.id)}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#E7B8B2] text-xs font-semibold text-[#9B3426] hover:bg-[#FFF5F5] cursor-pointer"
+                              >
+                                <Clock className="w-3.5 h-3.5" />
+                                Cancel ({Math.ceil(getRemainingCancelMinutes(ord))}m)
+                              </button>
+                            )}
                             {ord.status !== 'Cancelled' && (
                               ord.stampApproved ? (
                                 <span className="text-xs font-semibold text-[#2E6F4E] ml-auto">
@@ -456,6 +496,31 @@ export const CustomerLoyaltyDrawer: React.FC<CustomerLoyaltyDrawerProps> = ({
                               )
                             )}
                           </div>
+                          {getRemainingCancelMinutes(ord) > 0 && confirmCancelOrderId === ord.id && (
+                            <div className="rounded-lg bg-[#FFF5F5] border border-[#E7B8B2] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-[#7D2419]">
+                                Cancel order {ord.orderNumber}?
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={cancellingOrderId === ord.id}
+                                  onClick={() => setConfirmCancelOrderId(null)}
+                                  className="px-2.5 py-1 rounded-md border border-[#E8DFD3] bg-white text-xs font-semibold text-[#4A2E1B] cursor-pointer"
+                                >
+                                  Keep
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={cancellingOrderId === ord.id}
+                                  onClick={() => handleCancelHistoryOrder(ord)}
+                                  className="px-2.5 py-1 rounded-md bg-[#9B3426] text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+                                >
+                                  {cancellingOrderId === ord.id ? 'Cancelling...' : 'Yes, Cancel'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       );
                     })
