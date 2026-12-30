@@ -379,7 +379,12 @@ async function discoverWritableCharacteristic(
   preferredServiceUuid = '',
   preferredCharUuid = ''
 ): Promise<{ characteristic: BleCharacteristicLike; serviceUuid: string; charUuid: string } | null> {
-  const norm = (u?: string) => String(u || '').toLowerCase();
+  const norm = (u?: string) => {
+    const raw = String(u || '').trim().toLowerCase();
+    if (/^[0-9a-f]{4}$/.test(raw)) return `0000${raw}-0000-1000-8000-00805f9b34fb`;
+    if (/^[0-9a-f]{8}$/.test(raw)) return `${raw}-0000-1000-8000-00805f9b34fb`;
+    return raw;
+  };
 
   // Fast path on reconnect: try the exact service & characteristic that already worked
   if (preferredServiceUuid && server.getPrimaryService) {

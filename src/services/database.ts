@@ -15,6 +15,7 @@ import {
 import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
+  onAuthStateChanged,
   setPersistence,
   signInWithEmailAndPassword,
   signOut,
@@ -140,13 +141,156 @@ function stripUndefined<T>(value: T): T {
   return value;
 }
 
-export function getFirebaseAuthStatus(): { ready: boolean; email: string | null } {
+let lastAdminAuthError = '';
+
+function describeAuthConnectionError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  if (code === 'auth/operation-not-allowed') {
+    return 'Email/Password sign-in is disabled in Firebase Console. Go to Authentication → Sign-in method → Email/Password and enable it.';
+  }
+  if (code === 'auth/email-already-in-use') {
+    return `The Firebase Auth account for ${PLATFORM_ADMIN_EMAIL} already exists with a different password. Reset its password in Firebase Console → Authentication → Users (or sign in with that Firebase password).`;
+  }
+  if (code === 'auth/invalid-credential' || code === 'auth/wrong-password') {
+    return `Password did not match the Firebase Auth account for ${PLATFORM_ADMIN_EMAIL}. Update or reset it in Firebase Console → Authentication → Users.`;
+  }
+  if (code === 'auth/user-disabled') {
+    return `The Firebase Auth account for ${PLATFORM_ADMIN_EMAIL} is disabled in Firebase Console.`;
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while connecting to Firebase Authentication. Check your internet connection and retry.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'This website domain is not listed under Firebase Console → Authentication → Settings → Authorized domains.';
+  }
+  return err instanceof Error ? err.message : 'Unable to connect Firebase Authentication session.';
+}
+
+async function waitForFirebaseAuthReady(): Promise<void> {
+  const auth = getFirebaseAuth();
+  if (!auth) return;
+  const authWithReady = auth as { authStateReady?: () => Promise<void> };
+  if (typeof authWithReady.authStateReady === 'function') {
+    try {
+      await Promise.race([
+        authWithReady.authStateReady(),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    } catch {
+      // ignore timeout/readiness errors and proceed
+    }
+  }
+}
+
+export function getFirebaseAuthStatus(): {
+  ready: boolean;
+  email: string | null;
+  error?: string;
+} {
   const ready = isFirebaseReady();
   const auth = getFirebaseAuth();
   return {
     ready,
     email: auth?.currentUser?.email?.toLowerCase() || null,
+    error: lastAdminAuthError || undefined,
   };
+}
+
+export function subscribeFirebaseAuthStatus(
+  cb: (status: { ready: boolean; checked: boolean; email: string | null; error?: string }) => void
+): () => void {
+  const ready = isFirebaseReady();
+  const auth = getFirebaseAuth();
+  if (!ready || !auth) {
+    cb({ ready, checked: true, email: null, error: lastAdminAuthError || undefined });
+    return () => {};
+  }
+  cb({
+    ready: true,
+    checked: Boolean(auth.currentUser),
+    email: auth.currentUser?.email?.toLowerCase() || null,
+    error: lastAdminAuthError || undefined,
+  });
+  const unsub = onAuthStateChanged(auth, (user) => {
+    if (user?.email?.toLowerCase() === PLATFORM_ADMIN_EMAIL) {
+      lastAdminAuthError = '';
+    }
+    cb({
+      ready: true,
+      checked: true,
+      email: user?.email?.toLowerCase() || null,
+      error: lastAdminAuthError || undefined,
+    });
+  });
+  return unsub;
+}
+
+export async function reconnectAdminFirebaseAuth(passwordInput: string): Promise<UserRecord> {
+  await ensureFirebaseRuntimeReady();
+  const auth = getFirebaseAuth();
+  if (!isFirebaseReady() || !auth) {
+    throw new Error('Firebase is not initialized in this browser yet.');
+  }
+  await setPersistence(auth, browserLocalPersistence);
+  let uid = '';
+  try {
+    const cred = await signInWithEmailAndPassword(auth, PLATFORM_ADMIN_EMAIL, passwordInput);
+    uid = cred.user.uid;
+    lastAdminAuthError = '';
+  } catch (authErr) {
+    const code = (authErr as { code?: string })?.code || '';
+    if (
+      code === 'auth/user-not-found' ||
+      code === 'auth/invalid-credential' ||
+      code === 'auth/wrong-password'
+    ) {
+      try {
+        const created = await createUserWithEmailAndPassword(
+          auth,
+          PLATFORM_ADMIN_EMAIL,
+          passwordInput
+        );
+        uid = created.user.uid;
+        lastAdminAuthError = '';
+      } catch (createErr) {
+        const msg = describeAuthConnectionError(createErr);
+        lastAdminAuthError = msg;
+        throw new Error(msg);
+      }
+    } else {
+      const msg = describeAuthConnectionError(authErr);
+      lastAdminAuthError = msg;
+      throw new Error(msg);
+    }
+  }
+
+  const adminDoc: UserRecord = {
+    id: uid,
+    name: 'Platform Admin',
+    email: PLATFORM_ADMIN_EMAIL,
+    phone: '',
+    role: 'super_admin',
+    active: true,
+    createdAt: new Date().toISOString(),
+  };
+  try {
+    await saveDocument('users', uid, adminDoc);
+  } catch {
+    // Rules may already grant super_admin via token email
+  }
+  return adminDoc;
+}
+
+function getStoredSessionRole(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = window.localStorage.getItem('cremastamp_staff_profile');
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as { role?: string };
+    return parsed?.role || '';
+  } catch {
+    return '';
+  }
 }
 
 function formatFirebaseError(err: unknown, fallback: string): Error {
@@ -155,8 +299,17 @@ function formatFirebaseError(err: unknown, fallback: string): Error {
   if (code === 'permission-denied' || message.includes('Missing or insufficient permissions')) {
     const authUser = getFirebaseAuth()?.currentUser;
     if (!authUser) {
+      if (lastAdminAuthError) {
+        return new Error(lastAdminAuthError);
+      }
+      const role = getStoredSessionRole();
+      if (role === 'super_admin') {
+        return new Error(
+          `Your Firebase login session is not connected yet. Sign out and sign back in with ${PLATFORM_ADMIN_EMAIL} (ensure Email/Password sign-in is enabled in Firebase Authentication).`
+        );
+      }
       return new Error(
-        'Your Firebase login session is not connected yet. Sign out and sign back in with vivekchoudhary5606@gmail.com (ensure Email/Password sign-in is enabled in Firebase Authentication).'
+        'Your Firebase login session is not connected yet. Please sign out and sign back in with your email and password.'
       );
     }
     return new Error(
@@ -186,6 +339,7 @@ export async function fetchCollection<K extends CollectionName>(
   cafeId?: string
 ): Promise<DatabaseSchema[K]> {
   await ensureFirebaseRuntimeReady();
+  await waitForFirebaseAuthReady();
   const db = getFirestoreDb();
 
   if (isFirebaseReady() && db) {
@@ -222,6 +376,7 @@ export async function fetchDocument<K extends CollectionName>(
   id: string
 ): Promise<DatabaseSchema[K][number] | null> {
   await ensureFirebaseRuntimeReady();
+  await waitForFirebaseAuthReady();
   const db = getFirestoreDb();
 
   if (isFirebaseReady() && db) {
@@ -250,6 +405,7 @@ export async function saveDocument<K extends CollectionName>(
   data: DatabaseSchema[K][number]
 ): Promise<DatabaseSchema[K][number]> {
   await ensureFirebaseRuntimeReady();
+  await waitForFirebaseAuthReady();
   const db = getFirestoreDb();
 
   if (isFirebaseReady() && db) {
@@ -287,6 +443,7 @@ export async function patchDocument<K extends CollectionName>(
   partial: Partial<DatabaseSchema[K][number]>
 ): Promise<DatabaseSchema[K][number]> {
   await ensureFirebaseRuntimeReady();
+  await waitForFirebaseAuthReady();
   const db = getFirestoreDb();
 
   if (isFirebaseReady() && db) {
@@ -320,6 +477,7 @@ export async function patchDocument<K extends CollectionName>(
 // Generic delete
 export async function removeDocument(colName: CollectionName, id: string): Promise<void> {
   await ensureFirebaseRuntimeReady();
+  await waitForFirebaseAuthReady();
   const db = getFirestoreDb();
 
   if (isFirebaseReady() && db) {
@@ -677,6 +835,7 @@ export async function loginStaffUser(
               try {
                 const cred = await signInWithEmailAndPassword(auth, email, passwordInput);
                 uid = cred.user.uid;
+                lastAdminAuthError = '';
               } catch (authErr) {
                 const code = (authErr as { code?: string })?.code || '';
                 if (
@@ -687,9 +846,12 @@ export async function loginStaffUser(
                   try {
                     const created = await createUserWithEmailAndPassword(auth, email, passwordInput);
                     uid = created.user.uid;
-                  } catch {
-                    // Existing Firebase Auth account has a different password or Email/Password sign-in is disabled
+                    lastAdminAuthError = '';
+                  } catch (createErr) {
+                    lastAdminAuthError = describeAuthConnectionError(createErr);
                   }
+                } else {
+                  lastAdminAuthError = describeAuthConnectionError(authErr);
                 }
               }
               if (uid) {
@@ -709,8 +871,8 @@ export async function loginStaffUser(
                 }
                 return adminDoc;
               }
-            } catch {
-              // Fall back to returning verified server user if Firebase Auth is unavailable
+            } catch (outerErr) {
+              lastAdminAuthError = describeAuthConnectionError(outerErr);
             }
           }
           return json.user;

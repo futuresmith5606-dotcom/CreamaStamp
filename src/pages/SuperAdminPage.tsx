@@ -35,11 +35,12 @@ import type {
 } from '../types/models';
 import {
   generateId,
-  getFirebaseAuthStatus,
   patchDocument,
+  reconnectAdminFirebaseAuth,
   saveDocument,
   setCafeAccessDuration,
   subscribeCollection,
+  subscribeFirebaseAuthStatus,
   type DurationUnit,
 } from '../services/database';
 import { isPlatformAdminUser, PLATFORM_ADMIN_EMAIL } from '../lib/constants';
@@ -88,10 +89,20 @@ export const SuperAdminPage: React.FC = () => {
     []
   );
 
+  const [fbAuthStatus, setFbAuthStatus] = useState<{
+    ready: boolean;
+    checked: boolean;
+    email: string | null;
+    error?: string;
+  }>({ ready: false, checked: false, email: null });
+  const [reconnectPassword, setReconnectPassword] = useState('');
+  const [reconnectBusy, setReconnectBusy] = useState(false);
+
   const isAdmin = isPlatformAdminUser(staffUser);
 
   useEffect(() => {
     initSoundUnlockListeners();
+    return subscribeFirebaseAuthStatus(setFbAuthStatus);
   }, []);
 
   useEffect(() => {
@@ -409,25 +420,68 @@ export const SuperAdminPage: React.FC = () => {
         </div>
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto space-y-6">
-          {(() => {
-            const fbStatus = getFirebaseAuthStatus();
-            if (!fbStatus.ready || fbStatus.email === PLATFORM_ADMIN_EMAIL) return null;
-            return (
-              <div className="bg-[#FFF5F5] border-2 border-[#E7B8B2] rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[#9B3426]">
-                <p className="leading-relaxed">
-                  <strong>One-time Firebase reconnect required:</strong> Your browser is not signed into Firebase Auth as{' '}
-                  <span className="font-mono">{PLATFORM_ADMIN_EMAIL}</span> yet. Click <strong>Reconnect Admin</strong> and sign back in once to save approvals &amp; duration changes to Firestore.
-                </p>
-                <button
-                  type="button"
-                  onClick={signOutStaff}
-                  className="px-3.5 py-2 rounded-xl bg-[#9B3426] text-white font-semibold hover:bg-[#7A271C] whitespace-nowrap cursor-pointer"
+          {fbAuthStatus.ready &&
+            fbAuthStatus.checked &&
+            fbAuthStatus.email !== PLATFORM_ADMIN_EMAIL && (
+              <div className="bg-[#FFF5F5] border-2 border-[#E7B8B2] rounded-2xl p-4 space-y-3 text-xs text-[#9B3426]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="leading-relaxed">
+                    <strong>Firebase session not connected:</strong>{' '}
+                    {fbAuthStatus.error ? (
+                      <span>{fbAuthStatus.error}</span>
+                    ) : (
+                      <>
+                        Your browser is not signed into Firebase Auth as{' '}
+                        <span className="font-mono">{PLATFORM_ADMIN_EMAIL}</span> yet. Reconnect
+                        below to save approvals &amp; changes to Firestore.
+                      </>
+                    )}
+                  </p>
+                </div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!reconnectPassword.trim()) return;
+                    setReconnectBusy(true);
+                    try {
+                      await reconnectAdminFirebaseAuth(reconnectPassword);
+                      setReconnectPassword('');
+                      showToast('Firebase Admin session connected!');
+                    } catch (err) {
+                      showToast(
+                        err instanceof Error ? err.message : 'Unable to connect Firebase Auth.',
+                        'error'
+                      );
+                    } finally {
+                      setReconnectBusy(false);
+                    }
+                  }}
+                  className="flex flex-wrap items-center gap-2"
                 >
-                  Reconnect Admin
-                </button>
+                  <input
+                    type="password"
+                    value={reconnectPassword}
+                    onChange={(e) => setReconnectPassword(e.target.value)}
+                    placeholder={`Password for ${PLATFORM_ADMIN_EMAIL}`}
+                    className="flex-1 min-w-[200px] max-w-xs rounded-xl border border-[#E7B8B2] bg-white px-3 py-2 text-xs text-[#2C1E16]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={reconnectBusy || !reconnectPassword.trim()}
+                    className="px-3.5 py-2 rounded-xl bg-[#9B3426] text-white font-semibold hover:bg-[#7A271C] whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    {reconnectBusy ? 'Connecting...' : 'Reconnect Admin'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={signOutStaff}
+                    className="px-3 py-2 rounded-xl border border-[#E7B8B2] bg-white text-[#9B3426] font-semibold hover:bg-[#FFF0EE] whitespace-nowrap cursor-pointer"
+                  >
+                    Sign Out
+                  </button>
+                </form>
               </div>
-            );
-          })()}
+            )}
 
           {/* Always-visible Pending Cafe Approval Requests Banner */}
           {pendingCafeList.length > 0 && (

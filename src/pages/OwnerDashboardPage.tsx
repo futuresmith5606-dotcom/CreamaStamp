@@ -46,9 +46,11 @@ import type {
   Supplier,
 } from '../types/models';
 import {
+  loginStaffUser,
   patchDocument,
   reviewRedemptionRequest,
   subscribeCollection,
+  subscribeFirebaseAuthStatus,
   updateOrderStatus,
 } from '../services/database';
 import { useAuth } from '../context/AuthContext';
@@ -189,8 +191,18 @@ export const OwnerDashboardPage: React.FC = () => {
       : 'CremaStamp — Cafe QR Menu, Ordering & Loyalty Platform'
   );
 
+  const [fbAuthStatus, setFbAuthStatus] = useState<{
+    ready: boolean;
+    checked: boolean;
+    email: string | null;
+    error?: string;
+  }>({ ready: false, checked: false, email: null });
+  const [ownerReconnectPass, setOwnerReconnectPass] = useState('');
+  const [ownerReconnectBusy, setOwnerReconnectBusy] = useState(false);
+
   useEffect(() => {
     initSoundUnlockListeners();
+    return subscribeFirebaseAuthStatus(setFbAuthStatus);
   }, []);
 
   useEffect(() => {
@@ -899,7 +911,63 @@ export const OwnerDashboardPage: React.FC = () => {
 
 
         {/* Active Module Content */}
-        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto space-y-4">
+          {fbAuthStatus.ready &&
+            fbAuthStatus.checked &&
+            staffUser?.role === 'cafe_owner' &&
+            (!fbAuthStatus.email ||
+              (staffUser.email && fbAuthStatus.email !== staffUser.email.toLowerCase())) && (
+              <div className="bg-[#FFF5F5] border-2 border-[#E7B8B2] rounded-2xl p-4 space-y-2.5 text-xs text-[#9B3426]">
+                <p className="leading-relaxed">
+                  <strong>Reconnect your cafe login:</strong> Your browser is not signed into
+                  Firebase for <span className="font-mono">{staffUser.email}</span> yet. Enter your
+                  cafe password once below so approving orders, billing &amp; saves work without
+                  interruption.
+                </p>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!staffUser.email || !ownerReconnectPass.trim()) return;
+                    setOwnerReconnectBusy(true);
+                    try {
+                      await loginStaffUser(staffUser.email, ownerReconnectPass, 'cafe_owner');
+                      setOwnerReconnectPass('');
+                      showToast('Cafe login reconnected! You can approve orders now.');
+                    } catch (err) {
+                      showToast(
+                        err instanceof Error ? err.message : 'Could not reconnect login.',
+                        'error'
+                      );
+                    } finally {
+                      setOwnerReconnectBusy(false);
+                    }
+                  }}
+                  className="flex flex-wrap items-center gap-2"
+                >
+                  <input
+                    type="password"
+                    value={ownerReconnectPass}
+                    onChange={(e) => setOwnerReconnectPass(e.target.value)}
+                    placeholder={`Password for ${staffUser.email}`}
+                    className="flex-1 min-w-[200px] max-w-xs rounded-xl border border-[#E7B8B2] bg-white px-3 py-2 text-xs text-[#2C1E16]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={ownerReconnectBusy || !ownerReconnectPass.trim()}
+                    className="px-3.5 py-2 rounded-xl bg-[#9B3426] text-white font-semibold hover:bg-[#7A271C] whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    {ownerReconnectBusy ? 'Connecting...' : 'Reconnect Login'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={signOutStaff}
+                    className="px-3 py-2 rounded-xl border border-[#E7B8B2] bg-white text-[#9B3426] font-semibold hover:bg-[#FFF0EE] whitespace-nowrap cursor-pointer"
+                  >
+                    Sign Out
+                  </button>
+                </form>
+              </div>
+            )}
           {!cafe ? (
             <div className="bg-white border border-[#E8DFD3] rounded-xl p-8 text-center space-y-3">
               <p className="text-sm text-[#6B472E]">Synchronizing cafe data...</p>
