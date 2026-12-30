@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  AlertTriangle,
   Bluetooth,
   Check,
   Copy,
@@ -9,6 +10,7 @@ import {
   FileDown,
   KeyRound,
   Printer,
+  RotateCcw,
   Send,
   Trash2,
   Unplug,
@@ -31,6 +33,7 @@ import {
   dbHelpers,
   generateId,
   patchDocument,
+  resetCafeActivityData,
   uploadAssetFile,
 } from '../../services/database';
 import {
@@ -51,6 +54,7 @@ import {
   connectUsbPrinter,
   disconnectPrinter,
   getPrinterCapabilityStatus,
+  printBillSmart,
   printKotSmart,
   subscribePrinterState,
   type ActivePrinterState,
@@ -64,6 +68,13 @@ interface OwnerQrSettingsPanelProps {
   subscription: SubscriptionRecord | null;
   staffMembers?: StaffMember[];
   ownerUserId?: string;
+  activityCounts?: {
+    orders: number;
+    loyaltyCards: number;
+    payments: number;
+    expenses: number;
+    purchases: number;
+  };
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -83,8 +94,15 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
   settings,
   staffMembers = [],
   ownerUserId,
+  activityCounts,
   onToast,
 }) => {
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetConfirmText, setResetConfirmText] = useState('');
+  const [resetOrdersLoyalty, setResetOrdersLoyalty] = useState(true);
+  const [resetFinancials, setResetFinancials] = useState(true);
+  const [resetInventoryLogs, setResetInventoryLogs] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [tableCountInput, setTableCountInput] = useState(String(settings.tableCount || 8));
@@ -362,12 +380,101 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
     try {
       const method = await printKotSmart(sampleOrder, cafe, printerMode);
       onToast(
-        method === 'pdf'
+        method === 'airprint'
+          ? 'Opened iOS Print Sheet for test KOT!'
+          : method === 'pdf'
           ? 'Downloaded 58mm thermal KOT PDF preview.'
           : `Test KOT sent directly to ${method.toUpperCase()} printer!`
       );
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Test print failed', 'error');
+    }
+  };
+
+  const handleTestBillPrint = async () => {
+    const sampleOrder: Order = {
+      id: 'test_bill',
+      orderNumber: 'TEST-01',
+      kotNumber: 'K-TEST',
+      cafeId: cafe.id,
+      customerName: 'Printer Test',
+      customerUsername: 'test01',
+      customerMobile: '',
+      orderType: 'dine_in',
+      tableNumber: '1',
+      items: [
+        {
+          menuItemId: 'sample',
+          name: 'Cappuccino (Test)',
+          basePrice: 180,
+          quantity: 1,
+          isVeg: true,
+          selectedCustomisations: [],
+          selectedAddOns: [],
+          lineTotal: 180,
+        },
+      ],
+      subtotal: 180,
+      discountAmount: 0,
+      taxAmount: 0,
+      serviceChargeAmount: 0,
+      deliveryFee: 0,
+      total: 180,
+      paymentMethod: 'cash',
+      paymentStatus: 'paid',
+      status: 'Completed',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      const method = await printBillSmart(sampleOrder, cafe, { ...settings, printerMode });
+      onToast(
+        method === 'airprint'
+          ? 'Opened iOS Print Sheet for test bill!'
+          : method === 'pdf'
+          ? 'Opened 58mm thermal test bill PDF.'
+          : `Test bill sent directly to ${method.toUpperCase()} printer!`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Test bill print failed', 'error');
+    }
+  };
+
+  const handleConfirmResetData = async () => {
+    if (resetConfirmText.trim().toUpperCase() !== 'RESET') return;
+    if (!resetOrdersLoyalty && !resetFinancials && !resetInventoryLogs) {
+      onToast('Select at least one category to reset.', 'error');
+      return;
+    }
+    setResetBusy(true);
+    try {
+      const result = await resetCafeActivityData(cafe.id, {
+        clearOrdersAndLoyalty: resetOrdersLoyalty,
+        clearFinancials: resetFinancials,
+        clearInventoryHistory: resetInventoryLogs,
+      });
+      setResetModalOpen(false);
+      setResetConfirmText('');
+
+      if (result.failedCollections.length > 0) {
+        const permDenied = (result.errorMessage || '').toLowerCase().includes('permission');
+        onToast(
+          permDenied
+            ? `Cleared ${result.totalDeleted} record(s), but Firebase blocked deleting: ${result.failedCollections.join(', ')}. Please publish the updated firestore.rules in Firebase Console.`
+            : `Reset partially completed (${result.totalDeleted} cleared). Could not clear: ${result.failedCollections.join(', ')}.`,
+          'error'
+        );
+      } else {
+        onToast(
+          `Reset complete! Cleared ${result.totalDeleted} record(s)${
+            result.inventoryLogsCleared > 0 ? ` and ${result.inventoryLogsCleared} stock log(s)` : ''
+          }. Login, menu, settings & QR codes are untouched.`
+        );
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to reset cafe data', 'error');
+    } finally {
+      setResetBusy(false);
     }
   };
 
@@ -897,14 +1004,63 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
                 <Printer className="w-3.5 h-3.5" />
                 Test Print KOT
               </button>
+              <button
+                type="button"
+                onClick={handleTestBillPrint}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#CFE4D7] bg-[#F3F9F5] text-xs font-semibold text-[#23593D] hover:bg-[#E8F3EC] cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Test Print Bill
+              </button>
             </div>
           </div>
+          {printerCaps.isIos && !hasBluetoothApi && (
+            <div className="rounded-xl bg-[#F3F9F5] border border-[#CFE4D7] px-4 py-3.5 space-y-2.5 text-xs text-[#23593D]">
+              <p className="font-semibold text-sm">iPhone / iPad Printer Setup</p>
+              <p className="leading-relaxed">
+                Apple disables direct Web Bluetooth inside Safari &amp; Chrome on iOS, so you have two working options:
+              </p>
+              <ul className="list-disc pl-4 space-y-1 leading-relaxed">
+                <li>
+                  <strong>Direct Bluetooth (no extra app to print):</strong> Install the free{' '}
+                  <strong>Bluefy</strong> browser from the App Store and open CremaStamp inside Bluefy —
+                  then tap <strong>Connect Bluetooth Printer</strong>.
+                </li>
+                <li>
+                  <strong>Safari / Chrome Print Sheet (works right now):</strong> Tapping{' '}
+                  <strong>Print Bill</strong>, <strong>KOT</strong>, or <strong>Print Register</strong>{' '}
+                  opens the native iOS Print Sheet for AirPrint or sharing to your printer app (Munbyn,
+                  Xprinter, Phomemo, Epson, Star).
+                </li>
+              </ul>
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyToClipboardSafe(window.location.href);
+                  onToast(
+                    ok ? 'Link copied! Paste it into the Bluefy browser on your iPhone/iPad.' : 'Copy this page URL manually.',
+                    ok ? 'success' : 'error'
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2E6F4E] text-white font-semibold hover:bg-[#23593D] cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Copy Link for Bluefy (iOS Bluetooth)
+              </button>
+            </div>
+          )}
+          {printerCaps.isIos && hasBluetoothApi && (
+            <div className="rounded-xl bg-[#F3F9F5] border border-[#CFE4D7] px-4 py-2.5 text-xs text-[#23593D]">
+              <strong>iOS Web Bluetooth ready!</strong> Using iOS-safe 20-byte BLE packets for 2-inch
+              thermal printers. Keep your printer on and close by while pairing.
+            </div>
+          )}
           {printerCaps.blockedByPolicy && (
             <div className="rounded-xl bg-[#FFF9F2] border border-[#EAD4BA] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-[#7A4419]">
               <p className="leading-relaxed">
                 <strong>Preview frame restriction:</strong> Bluetooth and USB pairing are blocked inside
                 this embedded preview window. Open CremaStamp directly in a new Chrome/Edge tab to pair your
-                thermal printer, or use <strong>No Printer (PDF Mode)</strong> here.
+                thermal printer, or use <strong>Print Sheet / PDF Mode</strong> here.
               </p>
               {typeof window !== 'undefined' && (
                 <a
@@ -923,12 +1079,19 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             {(
               [
-                { id: 'none', label: 'No Printer (PDF Mode)', icon: Printer, note: 'Downloads/prints 58mm PDF' },
+                {
+                  id: 'none',
+                  label: printerCaps.isIos ? 'Print Sheet / PDF Mode' : 'No Printer (PDF Mode)',
+                  icon: Printer,
+                  note: printerCaps.isIos ? 'AirPrint & Printer Apps (iOS)' : 'Downloads/prints 58mm PDF',
+                },
                 {
                   id: 'usb',
                   label: 'USB Thermal Printer',
                   icon: Usb,
-                  note: !hasUsbApi
+                  note: printerCaps.isIos
+                    ? 'Desktop Chrome/Edge only'
+                    : !hasUsbApi
                     ? 'Needs Chrome/Edge desktop'
                     : !printerCaps.usbAllowed
                     ? 'Open in new tab to pair USB'
@@ -938,7 +1101,11 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
                   id: 'bluetooth',
                   label: 'Bluetooth Printer',
                   icon: Bluetooth,
-                  note: !hasBluetoothApi
+                  note: printerCaps.isIos && !hasBluetoothApi
+                    ? 'Use Bluefy browser on iOS'
+                    : printerCaps.isIos && hasBluetoothApi
+                    ? 'Bluefy BLE ready (20-byte safe)'
+                    : !hasBluetoothApi
                     ? 'Needs Chrome/Edge over HTTPS'
                     : !printerCaps.bluetoothAllowed
                     ? 'Open in new tab to pair BLE'
@@ -1193,6 +1360,67 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
 
 
 
+      {/* Reset Cafe Activity Data (Danger Zone — Login, Menu, Settings & QR untouched) */}
+      <div className="bg-[#FFF8F7] border border-[#E7B8B2] rounded-2xl p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <span className="w-9 h-9 rounded-xl bg-[#FCEAE8] text-[#9B3426] flex items-center justify-center shrink-0 mt-0.5">
+              <AlertTriangle className="w-5 h-5" />
+            </span>
+            <div>
+              <h3 className="font-display text-lg font-semibold text-[#7D2419]">
+                Reset Cafe Activity Data
+              </h3>
+              <p className="text-xs text-[#8C453B] leading-relaxed mt-0.5">
+                Start fresh by resetting orders, customer lists, loyalty stamps, bills, and financial records to zero — without touching your cafe login, menu, settings, or printed QR codes.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setResetConfirmText('');
+              setResetModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#9B3426] text-white text-xs font-semibold hover:bg-[#7D2419] whitespace-nowrap cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset Data to Zero
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <div className="rounded-xl bg-white border border-[#F0CBC6] p-3.5 space-y-1.5">
+            <p className="font-semibold text-[#7D2419]">Will Be Cleared (Reset to 0)</p>
+            <ul className="space-y-1 text-[#6B472E]">
+              <li>
+                • Orders, Bills, KOT queue &amp; sales totals
+                {activityCounts ? ` (${activityCounts.orders})` : ''}
+              </li>
+              <li>
+                • Customer loyalty cards, stamps &amp; gift history
+                {activityCounts ? ` (${activityCounts.loyaltyCards} cards)` : ''}
+              </li>
+              <li>
+                • Payments, expenses &amp; purchase logs
+                {activityCounts
+                  ? ` (${activityCounts.payments + activityCounts.expenses + activityCounts.purchases})`
+                  : ''}
+              </li>
+            </ul>
+          </div>
+          <div className="rounded-xl bg-[#F3F9F5] border border-[#CFE4D7] p-3.5 space-y-1.5">
+            <p className="font-semibold text-[#23593D]">Always Kept 100% Safe</p>
+            <ul className="space-y-1 text-[#2E6F4E]">
+              <li>• Cafe login email, password &amp; staff accounts</li>
+              <li>• Menu items, categories, prices &amp; recipes</li>
+              <li>• Cafe profile, GST/printer settings &amp; reward gifts</li>
+              <li>• Permanent Cafe ID, table QR codes &amp; plan timer</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
       {/* Support Request to Super Admin */}
       <form
         onSubmit={handleSubmitTicket}
@@ -1225,6 +1453,122 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
           Send Support Ticket
         </button>
       </form>
+
+      {/* Confirmation Modal for Cafe Activity Reset */}
+      {resetModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-[#1F140E]/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-modal-title"
+        >
+          <div className="w-full max-w-md bg-white border border-[#E7B8B2] rounded-2xl shadow-2xl p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <span className="w-10 h-10 rounded-xl bg-[#FCEAE8] text-[#9B3426] flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </span>
+              <div>
+                <h4 id="reset-modal-title" className="font-display text-lg font-semibold text-[#7D2419]">
+                  Reset {cafe.name} Activity Data?
+                </h4>
+                <p className="text-xs text-[#6B472E] mt-1 leading-relaxed">
+                  This permanently clears the selected records for <strong>{cafe.id}</strong> and cannot be undone. Your login, menu, settings, and printed QR codes will NOT be affected.
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2 rounded-xl bg-[#FAF6F0] border border-[#E8DFD3] p-3.5 text-xs">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetOrdersLoyalty}
+                  onChange={(e) => setResetOrdersLoyalty(e.target.checked)}
+                  className="mt-0.5 accent-[#9B3426]"
+                />
+                <span>
+                  <strong className="text-[#2C1E16]">Orders, Customers, Loyalty &amp; KOTs</strong>
+                  <span className="block text-[#8B654B]">
+                    Clears all orders, bills, customer stamp cards, stamp requests, gift redemptions &amp; notifications.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetFinancials}
+                  onChange={(e) => setResetFinancials(e.target.checked)}
+                  className="mt-0.5 accent-[#9B3426]"
+                />
+                <span>
+                  <strong className="text-[#2C1E16]">Payments, Expenses &amp; Purchases</strong>
+                  <span className="block text-[#8B654B]">
+                    Resets revenue, expenses, payment ledger, and purchase invoices to zero.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetInventoryLogs}
+                  onChange={(e) => setResetInventoryLogs(e.target.checked)}
+                  className="mt-0.5 accent-[#9B3426]"
+                />
+                <span>
+                  <strong className="text-[#2C1E16]">Clear Inventory Stock History (Optional)</strong>
+                  <span className="block text-[#8B654B]">
+                    Clears only past stock logs; ingredient names &amp; current stock counts stay untouched.
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div>
+              <label
+                htmlFor="confirm-reset-input"
+                className="block text-xs font-semibold text-[#6B472E] mb-1"
+              >
+                Type <span className="font-mono text-[#9B3426]">RESET</span> to confirm
+              </label>
+              <input
+                id="confirm-reset-input"
+                type="text"
+                autoComplete="off"
+                value={resetConfirmText}
+                onChange={(e) => setResetConfirmText(e.target.value)}
+                placeholder="RESET"
+                className="w-full rounded-lg border border-[#E7B8B2] px-3 py-2 text-sm font-mono uppercase focus:outline-none focus:border-[#9B3426]"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={resetBusy}
+                onClick={() => {
+                  setResetModalOpen(false);
+                  setResetConfirmText('');
+                }}
+                className="px-4 py-2 rounded-xl border border-[#E8DFD3] text-xs font-semibold text-[#4A2E1B] hover:bg-[#FAF6F0] disabled:opacity-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={
+                  resetBusy ||
+                  resetConfirmText.trim().toUpperCase() !== 'RESET' ||
+                  (!resetOrdersLoyalty && !resetFinancials && !resetInventoryLogs)
+                }
+                onClick={handleConfirmResetData}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#9B3426] text-white text-xs font-semibold hover:bg-[#7D2419] disabled:opacity-40 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                {resetBusy ? 'Resetting...' : 'Yes, Reset to Zero'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

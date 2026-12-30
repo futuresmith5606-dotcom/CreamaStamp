@@ -83,7 +83,9 @@ export const OwnerKotPanel: React.FC<OwnerKotPanelProps> = ({
     setBusyId(ord.id);
     try {
       const method = await printKotSmart(ord, cafe, settings.printerMode);
-      if (method === 'pdf') {
+      if (method === 'airprint') {
+        onToast(`Opened iOS Print Sheet for KOT ${ord.kotNumber || ord.orderNumber}.`);
+      } else if (method === 'pdf') {
         onToast('Downloaded 58mm thermal KOT PDF.');
       } else {
         onToast(`Printed KOT on ${method.toUpperCase()} printer.`);
@@ -99,7 +101,9 @@ export const OwnerKotPanel: React.FC<OwnerKotPanelProps> = ({
     setBusyId(ord.id);
     try {
       const method = await printBillSmart(ord, cafe, settings);
-      if (method === 'pdf') {
+      if (method === 'airprint') {
+        onToast(`Opened iOS Print Sheet for bill ${ord.orderNumber}.`);
+      } else if (method === 'pdf') {
         onToast(`Opened 58mm thermal bill PDF for ${ord.orderNumber}.`);
       } else {
         onToast(`Reprinted bill ${ord.orderNumber} on ${method.toUpperCase()} printer.`);

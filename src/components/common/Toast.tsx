@@ -53,7 +53,7 @@ export const Toast: React.FC<ToastProps> = ({ toast, onDismiss }) => {
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[100] w-[calc(100%-2rem)] max-w-md no-print"
+      className="fixed safe-bottom-toast left-1/2 -translate-x-1/2 z-[100] w-[calc(100%-2rem)] max-w-md no-print"
     >
       <div
         className={`flex items-start gap-3 px-4 py-3.5 rounded-xl shadow-lg border ${

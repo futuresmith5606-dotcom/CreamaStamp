@@ -350,7 +350,7 @@ export function downloadOrderBillPdf(order: Order, cafe: Cafe, settings?: CafeSe
     maxWidth: 68,
   });
 
-  doc.save(`Bill-${order.orderNumber}.pdf`);
+  shareOrSavePdf(doc, `Bill-${order.orderNumber}.pdf`, `Bill ${order.orderNumber}`);
 }
 
 export function printThermalKot(order: Order, cafe: Cafe): void {
@@ -422,7 +422,11 @@ export function printThermalKot(order: Order, cafe: Cafe): void {
   }
 
   kotDoc.autoPrint();
-  kotDoc.save(`KOT-${order.kotNumber || order.orderNumber}.pdf`);
+  shareOrSavePdf(
+    kotDoc,
+    `KOT-${order.kotNumber || order.orderNumber}.pdf`,
+    `KOT ${order.kotNumber || order.orderNumber}`
+  );
 }
 
 function formatReceiptMoney(amount: number, sym = '₹'): string {
@@ -587,7 +591,7 @@ export function printThermalBill(order: Order, cafe: Cafe, settings?: CafeSettin
   doc.text('Powered by CremaStamp', 29, y, { align: 'center' });
 
   doc.autoPrint();
-  doc.save(`Bill-${order.orderNumber}.pdf`);
+  shareOrSavePdf(doc, `Bill-${order.orderNumber}.pdf`, `Bill ${order.orderNumber}`);
 }
 
 export function printThermalRegisterPdf(
@@ -703,7 +707,43 @@ export function printThermalRegisterPdf(
   doc.text('Powered by CremaStamp', 29, y, { align: 'center' });
 
   doc.autoPrint();
-  doc.save(`Register-${cafe.id}-${new Date().toISOString().slice(0, 10)}.pdf`);
+  shareOrSavePdf(
+    doc,
+    `Register-${cafe.id}-${new Date().toISOString().slice(0, 10)}.pdf`,
+    'Business Register'
+  );
+}
+
+export function shareOrSavePdf(doc: jsPDF, filename: string, title?: string): void {
+  const cleanName = filename.endsWith('.pdf') ? filename : `${filename}.pdf`;
+  const isIos =
+    typeof navigator !== 'undefined' &&
+    (/iphone|ipad|ipod/i.test(navigator.userAgent || '') ||
+      (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1));
+
+  if (isIos && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    try {
+      const blob = doc.output('blob');
+      const file = new File([blob], cleanName, { type: 'application/pdf' });
+      const nav = navigator as Navigator & {
+        canShare?: (data: ShareData) => boolean;
+      };
+      if (!nav.canShare || nav.canShare({ files: [file] })) {
+        nav
+          .share({ files: [file], title: title || cleanName })
+          .catch((err: unknown) => {
+            // User dismissing share sheet should not trigger a duplicate download
+            if ((err as { name?: string })?.name !== 'AbortError') {
+              doc.save(cleanName);
+            }
+          });
+        return;
+      }
+    } catch {
+      // Fall through to doc.save
+    }
+  }
+  doc.save(cleanName);
 }
 
 export function downloadCsvReport(filename: string, headers: string[], rows: (string | number)[][]): void {
@@ -723,7 +763,8 @@ export function downloadCsvReport(filename: string, headers: string[], rows: (st
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  // Defer revocation so iOS Safari finishes reading the blob before cleanup
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
 export async function copyToClipboardSafe(text: string): Promise<boolean> {
@@ -738,11 +779,16 @@ export async function copyToClipboardSafe(text: string): Promise<boolean> {
   try {
     const textarea = document.createElement('textarea');
     textarea.value = text;
+    textarea.setAttribute('readonly', '');
     textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '-9999px';
+    textarea.style.fontSize = '16px';
     textarea.style.opacity = '0';
     document.body.appendChild(textarea);
     textarea.focus();
     textarea.select();
+    textarea.setSelectionRange(0, text.length);
     const ok = document.execCommand('copy');
     document.body.removeChild(textarea);
     return ok;

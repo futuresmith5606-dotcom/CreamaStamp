@@ -1073,6 +1073,13 @@ export const OwnerDashboardPage: React.FC = () => {
                   subscription={subscription}
                   staffMembers={staffMembers}
                   ownerUserId={staffUser.id}
+                  activityCounts={{
+                    orders: orders.length,
+                    loyaltyCards: loyaltyCards.length,
+                    payments: payments.length,
+                    expenses: expenses.length,
+                    purchases: purchases.length,
+                  }}
                   onToast={showToast}
                 />
               )}

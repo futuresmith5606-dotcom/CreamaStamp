@@ -761,7 +761,7 @@ export const CustomerMenuPage: React.FC = () => {
 
       {/* STICKY BOTTOM CART / LIVE ORDER BAR (Compact, <=15% mobile height) */}
       {(cartCount > 0 || activeTrackedOrder) && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2rem)] max-w-xl no-print">
+        <div className="fixed safe-bottom-bar left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2rem)] max-w-xl no-print">
           <button
             type="button"
             onClick={() => setCartDrawerOpen(true)}

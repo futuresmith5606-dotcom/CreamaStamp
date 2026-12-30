@@ -133,7 +133,13 @@ export const OwnerOrdersPanel: React.FC<OwnerOrdersPanelProps> = ({
         printKotSmart(order, cafe, settings.printerMode),
       ]);
       onToast(
-        `Sent ${order.orderNumber} to KOT (${printMethod === 'pdf' ? 'PDF preview' : `printed via ${printMethod.toUpperCase()}`}).`
+        `Sent ${order.orderNumber} to KOT (${
+          printMethod === 'airprint'
+            ? 'iOS Print Sheet'
+            : printMethod === 'pdf'
+            ? 'PDF preview'
+            : `printed via ${printMethod.toUpperCase()}`
+        }).`
       );
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to send KOT', 'error');
@@ -147,7 +153,9 @@ export const OwnerOrdersPanel: React.FC<OwnerOrdersPanelProps> = ({
     try {
       const method = await printBillSmart(order, cafe, settings);
       onToast(
-        method === 'pdf'
+        method === 'airprint'
+          ? `Opened iOS Print Sheet for bill ${order.orderNumber}.`
+          : method === 'pdf'
           ? `Opened 58mm thermal bill PDF for ${order.orderNumber}.`
           : `Reprinted bill ${order.orderNumber} on ${method.toUpperCase()} printer.`
       );
@@ -167,7 +175,9 @@ export const OwnerOrdersPanel: React.FC<OwnerOrdersPanelProps> = ({
     try {
       const method = await printOrderRegisterSmart(sortedOrders, cafe, settings, statusFilter);
       onToast(
-        method === 'pdf'
+        method === 'airprint'
+          ? `Opened iOS Print Sheet for Business Register (${sortedOrders.length} orders).`
+          : method === 'pdf'
           ? `Opened 58mm thermal Business Register PDF (${sortedOrders.length} orders).`
           : `Printed Business Register (${sortedOrders.length} orders) on ${method.toUpperCase()} printer.`
       );

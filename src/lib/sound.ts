@@ -39,13 +39,31 @@ function getAudioContext(): AudioContext | null {
 export function initSoundUnlockListeners(): void {
   if (unlockBound || typeof window === 'undefined') return;
   unlockBound = true;
+  let primed = false;
   const unlock = () => {
     const ctx = getAudioContext();
-    if (ctx && ctx.state === 'suspended') {
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
       ctx.resume().catch(() => {});
+    }
+    if (!primed && ctx.state !== 'closed') {
+      try {
+        // Silent 1-sample buffer unlocks audio output on iOS Safari WebKit
+        const buffer = ctx.createBuffer(1, 1, 22050);
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(ctx.destination);
+        source.start(0);
+        primed = true;
+      } catch {
+        // ignore WebKit unlock edge cases
+      }
     }
   };
   window.addEventListener('pointerdown', unlock, { passive: true });
+  window.addEventListener('touchstart', unlock, { passive: true });
+  window.addEventListener('touchend', unlock, { passive: true });
+  window.addEventListener('click', unlock, { passive: true });
   window.addEventListener('keydown', unlock, { passive: true });
 }
 

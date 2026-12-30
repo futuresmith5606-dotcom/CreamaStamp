@@ -41,15 +41,21 @@ interface BleCharacteristicLike {
   writeValueWithoutResponse?: (val: BufferSource) => Promise<void>;
 }
 
+interface BleServiceLike {
+  getCharacteristics: () => Promise<BleCharacteristicLike[]>;
+}
+
+interface BleServerLike {
+  getPrimaryServices: () => Promise<BleServiceLike[]>;
+  getPrimaryService?: (uuid: string) => Promise<BleServiceLike>;
+}
+
 interface BleDeviceLike {
   name?: string;
+  addEventListener?: (event: string, listener: () => void) => void;
   gatt?: {
     connected: boolean;
-    connect: () => Promise<{
-      getPrimaryServices: () => Promise<{
-        getCharacteristics: () => Promise<BleCharacteristicLike[]>;
-      }[]>;
-    }>;
+    connect: () => Promise<BleServerLike>;
     disconnect: () => void;
   };
 }
@@ -118,6 +124,20 @@ export function isEmbeddedFrame(): boolean {
   }
 }
 
+export function isIosDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iphone|ipad|ipod/i.test(ua)) return true;
+  // iPadOS 13+ reports Macintosh UA with touch points
+  if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1) return true;
+  return false;
+}
+
+export function isBluefyBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /bluefy/i.test(navigator.userAgent || '') || (isIosDevice() && isWebBluetoothSupported());
+}
+
 export function isWebBluetoothSupported(): boolean {
   return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
 }
@@ -162,6 +182,8 @@ export function getPrinterCapabilityStatus() {
     bluetoothAllowed,
     usbSupported,
     usbAllowed,
+    isIos: isIosDevice(),
+    isBluefy: isBluefyBrowser(),
     embedded: isEmbeddedFrame(),
     blockedByPolicy:
       (bluetoothSupported && !bluetoothAllowed) || (usbSupported && !usbAllowed),
@@ -178,24 +200,34 @@ function formatHardwareError(err: unknown, channel: 'Bluetooth' | 'USB'): Error 
     (err as { name?: string })?.name === 'SecurityError'
   ) {
     return new Error(
-      `${channel} access is blocked inside this embedded preview frame. Open CremaStamp directly in a new Chrome/Edge tab to pair your ${channel} thermal printer, or use No Printer (58mm PDF Print) mode here.`
+      `${channel} access is blocked inside this embedded preview frame. Open CremaStamp directly in a new Chrome/Edge tab${isIosDevice() ? ' (or Bluefy on iPhone/iPad)' : ''} to pair your ${channel} thermal printer, or use Print Sheet / PDF mode here.`
     );
   }
   if ((err as { name?: string })?.name === 'NotFoundError' || lower.includes('cancelled')) {
     return new Error(`No ${channel} printer selected.`);
+  }
+  if (lower.includes('gatt') && isIosDevice()) {
+    return new Error(
+      'Bluetooth connection dropped on iOS. Keep the printer powered on & close by, make sure it is not locked to another app, then tap Connect Bluetooth Printer again.'
+    );
   }
   return err instanceof Error ? err : new Error(`${channel} connection failed.`);
 }
 
 export async function connectBluetoothPrinter(): Promise<ActivePrinterState> {
   if (!isWebBluetoothSupported()) {
+    if (isIosDevice()) {
+      throw new Error(
+        'Apple disables Web Bluetooth inside Safari and Chrome on iPhone/iPad. For direct Bluetooth printing on iOS, open this link in the free "Bluefy" browser from the App Store — or keep using Safari/Chrome where Bills, KOTs & Register open the iOS Print Sheet (AirPrint / Printer App).'
+      );
+    }
     throw new Error(
-      'Web Bluetooth is not supported in this browser. Open CremaStamp in Chrome/Edge on desktop or Android to pair a Bluetooth thermal printer.'
+      'Web Bluetooth is not supported in this browser. Open CremaStamp in Chrome/Edge on desktop or Android (or Bluefy on iOS) to pair a Bluetooth thermal printer.'
     );
   }
   if (!isBluetoothAllowedByPolicy()) {
     throw new Error(
-      'Bluetooth access is blocked inside this embedded preview frame. Open CremaStamp directly in a new Chrome/Edge tab to pair your Bluetooth thermal printer, or use No Printer (58mm PDF Print) mode here.'
+      'Bluetooth access is blocked inside this embedded preview frame. Open CremaStamp directly in a new browser tab to pair your Bluetooth thermal printer.'
     );
   }
 
@@ -205,13 +237,20 @@ export async function connectBluetoothPrinter(): Promise<ActivePrinterState> {
     };
   };
 
-  // Common ESC/POS printer BLE service UUIDs
+  // Expanded ESC/POS thermal printer BLE service UUIDs (Xprinter, Goojprt, Munbyn, RPP02N, PT-210, Rongta, etc.)
   const commonServices = [
     '000018f0-0000-1000-8000-00805f9b34fb',
     'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
     '49535343-fe7d-4ae5-8fa9-9fafd205e455',
     '0000ff00-0000-1000-8000-00805f9b34fb',
     '0000ffe0-0000-1000-8000-00805f9b34fb',
+    '0000fff0-0000-1000-8000-00805f9b34fb',
+    '0000fee7-0000-1000-8000-00805f9b34fb',
+    '0000ae30-0000-1000-8000-00805f9b34fb',
+    '0000e0ff-0000-1000-8000-00805f9b34fb',
+    '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
+    '0000180f-0000-1000-8000-00805f9b34fb',
+    '0000180a-0000-1000-8000-00805f9b34fb',
   ];
 
   let device: BleDeviceLike;
@@ -228,29 +267,75 @@ export async function connectBluetoothPrinter(): Promise<ActivePrinterState> {
     throw new Error('Selected Bluetooth device does not support GATT serial printing.');
   }
 
-  const server = await device.gatt.connect();
-  const services = await server.getPrimaryServices();
-  let writable: BleCharacteristicLike | null = null;
-
-  for (const svc of services) {
-    const chars = await svc.getCharacteristics();
-    for (const c of chars) {
-      if (c.properties?.write || c.properties?.writeWithoutResponse) {
-        writable = c;
-        break;
-      }
-    }
-    if (writable) break;
+  let server: BleServerLike;
+  try {
+    server = await device.gatt.connect();
+  } catch (err) {
+    throw formatHardwareError(err, 'Bluetooth');
   }
 
-  if (!writable) {
-    device.gatt.disconnect();
-    throw new Error('Connected to device, but no writable printer characteristic was found.');
+  // Some iOS Bluefy builds need explicit per-UUID lookup if getPrimaryServices() returns empty or fails
+  let services: BleServiceLike[] = [];
+  try {
+    services = await server.getPrimaryServices();
+  } catch {
+    services = [];
+  }
+
+  if (services.length === 0 && server.getPrimaryService) {
+    for (const uuid of commonServices) {
+      try {
+        const svc = await server.getPrimaryService(uuid);
+        if (svc) services.push(svc);
+      } catch {
+        // Service not present on this printer
+      }
+    }
+  }
+
+  let writable: BleCharacteristicLike | null = null;
+  let fallbackWritable: BleCharacteristicLike | null = null;
+
+  for (const svc of services) {
+    try {
+      const chars = await svc.getCharacteristics();
+      for (const c of chars) {
+        if (c.properties?.writeWithoutResponse && !writable) {
+          writable = c;
+          break;
+        }
+        if (c.properties?.write && !fallbackWritable) {
+          fallbackWritable = c;
+        }
+      }
+      if (writable) break;
+    } catch {
+      // Ignore unreadable GATT service (e.g., generic access)
+    }
+  }
+
+  const chosen = writable || fallbackWritable;
+  if (!chosen) {
+    try {
+      device.gatt.disconnect();
+    } catch {
+      // ignore
+    }
+    throw new Error(
+      'Connected to device, but no writable thermal printer characteristic was found. Make sure it is a BLE ESC/POS printer (not Bluetooth Classic audio/legacy only).'
+    );
   }
 
   await disconnectPrinter();
   btDevice = device;
-  btCharacteristic = writable;
+  btCharacteristic = chosen;
+  device.addEventListener?.('gattserverdisconnected', () => {
+    if (btDevice === device) {
+      btDevice = null;
+      btCharacteristic = null;
+      notifyListeners();
+    }
+  });
   notifyListeners();
   return getActivePrinterState();
 }
@@ -622,14 +707,269 @@ function encodeEscPosRegister(
   return buildEscPosPacket(lines);
 }
 
+function escapeHtml(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildKotHtmlFragment(order: Order, cafe: Cafe): string {
+  const rows = order.items
+    .map((item) => {
+      const portion = item.portion ? ` (${item.portion.toUpperCase()})` : '';
+      const mods = item.selectedCustomisations?.length
+        ? `<div class="sub">${escapeHtml(item.selectedCustomisations.map((c) => c.optionLabel).join(', '))}</div>`
+        : '';
+      const note = item.specialInstructions
+        ? `<div class="sub">Note: ${escapeHtml(item.specialInstructions)}</div>`
+        : '';
+      return `<div class="item"><div><strong>${item.quantity}x</strong> ${escapeHtml(item.name)}${escapeHtml(portion)}</div>${mods}${note}</div>`;
+    })
+    .join('');
+
+  return `
+    <section class="ticket">
+      <div class="center bold title">${escapeHtml(cafe.name.toUpperCase())}</div>
+      <div class="center bold">KITCHEN ORDER TICKET</div>
+      <div class="hr"></div>
+      <div class="bold">KOT: ${escapeHtml(order.kotNumber || order.orderNumber)}</div>
+      <div>Order: ${escapeHtml(order.orderNumber)}</div>
+      <div>Time: ${escapeHtml(formatDateTime(order.createdAt))}</div>
+      <div>Type: ${escapeHtml(order.orderType.replace('_', ' ').toUpperCase())}${order.tableNumber ? ` | T${escapeHtml(order.tableNumber)}` : ''}</div>
+      <div>Guest: ${escapeHtml(order.customerUsername ? `@${order.customerUsername}` : order.customerName)}</div>
+      <div class="hr"></div>
+      ${rows}
+      ${order.specialInstructions ? `<div class="hr"></div><div class="bold">Note: ${escapeHtml(order.specialInstructions)}</div>` : ''}
+      <div class="hr"></div>
+    </section>`;
+}
+
+function buildBillHtmlFragment(order: Order, cafe: Cafe, settings?: CafeSettings): string {
+  const sym = settings?.currencySymbol || '₹';
+  const rows = order.items
+    .map((item) => {
+      const portion = item.portion ? ` (${item.portion.toUpperCase()})` : '';
+      const mods = item.selectedCustomisations?.length
+        ? `<div class="sub">${escapeHtml(item.selectedCustomisations.map((c) => c.optionLabel).join(', '))}</div>`
+        : '';
+      return `<div class="row-wrap"><div class="row"><span>${escapeHtml(item.name)}${escapeHtml(portion)} x${item.quantity}</span><span>${escapeHtml(formatPrinterCurrency(item.lineTotal, sym))}</span></div>${mods}</div>`;
+    })
+    .join('');
+
+  return `
+    <section class="ticket">
+      <div class="center bold title">${escapeHtml(cafe.name.toUpperCase())}</div>
+      ${cafe.address ? `<div class="center sub">${escapeHtml(cafe.address)}</div>` : ''}
+      ${cafe.phone ? `<div class="center sub">Ph: ${escapeHtml(cafe.phone)}</div>` : ''}
+      ${settings?.gstEnabled && settings.gstNumber ? `<div class="center sub">GSTIN: ${escapeHtml(settings.gstNumber)}</div>` : ''}
+      <div class="center bold">TAX INVOICE / BILL</div>
+      <div class="hr"></div>
+      <div class="bold">Bill: ${escapeHtml(order.orderNumber)}</div>
+      <div>Date: ${escapeHtml(formatDateTime(order.createdAt))}</div>
+      <div>Type: ${escapeHtml(order.orderType.replace('_', ' ').toUpperCase())}${order.tableNumber ? ` | T${escapeHtml(order.tableNumber)}` : ''}</div>
+      <div>Guest: ${escapeHtml(order.customerName)}${order.customerUsername ? ` (@${escapeHtml(order.customerUsername)})` : ''}</div>
+      <div class="hr"></div>
+      <div class="row bold"><span>ITEM x QTY</span><span>AMT</span></div>
+      <div class="hr-thin"></div>
+      ${rows}
+      <div class="hr"></div>
+      <div class="row"><span>Subtotal</span><span>${escapeHtml(formatPrinterCurrency(order.subtotal, sym))}</span></div>
+      ${order.discountAmount > 0 ? `<div class="row"><span>Discount${order.discountCode ? ` (${escapeHtml(order.discountCode)})` : ''}</span><span>-${escapeHtml(formatPrinterCurrency(order.discountAmount, sym))}</span></div>` : ''}
+      ${order.taxAmount > 0 ? `<div class="row"><span>${settings?.gstEnabled ? `GST (${settings.taxPercent}%)` : 'Taxes'}</span><span>${escapeHtml(formatPrinterCurrency(order.taxAmount, sym))}</span></div>` : ''}
+      ${order.serviceChargeAmount > 0 ? `<div class="row"><span>Service Charge</span><span>${escapeHtml(formatPrinterCurrency(order.serviceChargeAmount, sym))}</span></div>` : ''}
+      ${order.deliveryFee > 0 ? `<div class="row"><span>Delivery Fee</span><span>${escapeHtml(formatPrinterCurrency(order.deliveryFee, sym))}</span></div>` : ''}
+      <div class="hr"></div>
+      <div class="row bold total"><span>TOTAL</span><span>${escapeHtml(formatPrinterCurrency(order.total, sym))}</span></div>
+      <div class="hr"></div>
+      <div class="row"><span>Payment</span><span>${escapeHtml(order.paymentMethod.toUpperCase())} (${escapeHtml(order.paymentStatus.toUpperCase())})</span></div>
+      ${order.status === 'Cancelled' ? '<div class="center bold">*** CANCELLED ORDER ***</div>' : ''}
+      <div class="center sub mt">Thank you for visiting!</div>
+      <div class="center sub">Powered by CremaStamp</div>
+    </section>`;
+}
+
+function buildRegisterHtmlFragment(
+  orders: Order[],
+  cafe: Cafe,
+  settings?: CafeSettings,
+  filterLabel = 'All'
+): string {
+  const sym = settings?.currencySymbol || '₹';
+  const validOrders = orders.filter((o) => o.status !== 'Cancelled');
+  const cancelledOrders = orders.filter((o) => o.status === 'Cancelled');
+  const completedOrders = orders.filter((o) => o.status === 'Completed');
+  const activeOrders = validOrders.filter((o) => o.status !== 'Completed');
+
+  const grossSales = validOrders.reduce((s, o) => s + (o.total || 0), 0);
+  const paidRevenue = validOrders
+    .filter((o) => o.paymentStatus === 'paid')
+    .reduce((s, o) => s + (o.total || 0), 0);
+  const pendingRevenue = validOrders
+    .filter((o) => o.paymentStatus !== 'paid')
+    .reduce((s, o) => s + (o.total || 0), 0);
+  const totalTax = validOrders.reduce((s, o) => s + (o.taxAmount || 0), 0);
+  const totalDiscount = validOrders.reduce((s, o) => s + (o.discountAmount || 0), 0);
+
+  const byMode = validOrders.reduce<Record<string, number>>((acc, o) => {
+    const key = (o.paymentMethod || 'cash').toUpperCase();
+    acc[key] = (acc[key] || 0) + (o.total || 0);
+    return acc;
+  }, {});
+
+  const listed = orders.slice(0, 80);
+
+  return `
+    <section class="ticket">
+      <div class="center bold title">${escapeHtml(cafe.name.toUpperCase())}</div>
+      <div class="center bold">BUSINESS REGISTER REPORT</div>
+      <div class="center sub">Printed: ${escapeHtml(formatDateTime(new Date().toISOString()))}</div>
+      <div class="center sub">Filter: ${escapeHtml(filterLabel)}</div>
+      <div class="hr"></div>
+      <div class="row"><span>Total Orders</span><span>${orders.length}</span></div>
+      <div class="row"><span>Active Orders</span><span>${activeOrders.length}</span></div>
+      <div class="row"><span>Completed Orders</span><span>${completedOrders.length}</span></div>
+      <div class="row"><span>Cancelled Orders</span><span>${cancelledOrders.length}</span></div>
+      <div class="hr"></div>
+      <div class="row bold"><span>GROSS SALES</span><span>${escapeHtml(formatPrinterCurrency(grossSales, sym))}</span></div>
+      <div class="row"><span>Paid Collected</span><span>${escapeHtml(formatPrinterCurrency(paidRevenue, sym))}</span></div>
+      <div class="row"><span>Pending Dues</span><span>${escapeHtml(formatPrinterCurrency(pendingRevenue, sym))}</span></div>
+      ${totalDiscount > 0 ? `<div class="row"><span>Discounts</span><span>${escapeHtml(formatPrinterCurrency(totalDiscount, sym))}</span></div>` : ''}
+      ${totalTax > 0 ? `<div class="row"><span>GST / Taxes</span><span>${escapeHtml(formatPrinterCurrency(totalTax, sym))}</span></div>` : ''}
+      <div class="hr"></div>
+      <div class="bold">PAYMENT BREAKDOWN</div>
+      ${Object.entries(byMode)
+        .map(
+          ([mode, amount]) =>
+            `<div class="row"><span>${escapeHtml(mode)}</span><span>${escapeHtml(formatPrinterCurrency(amount, sym))}</span></div>`
+        )
+        .join('')}
+      <div class="hr"></div>
+      <div class="bold">ORDERS (${listed.length}${orders.length > 80 ? ` of ${orders.length}` : ''})</div>
+      <div class="hr-thin"></div>
+      ${listed
+        .map(
+          (ord) => `
+          <div class="row-wrap">
+            <div class="row"><span>${escapeHtml(ord.orderNumber)} ${escapeHtml(ord.status.slice(0, 4).toUpperCase())}</span><span>${escapeHtml(formatPrinterCurrency(ord.total, sym))}</span></div>
+            <div class="sub">${escapeHtml(ord.paymentMethod.toUpperCase())}/${escapeHtml(ord.paymentStatus.toUpperCase())}${ord.tableNumber ? ` | T${escapeHtml(ord.tableNumber)}` : ''} | ${escapeHtml(ord.customerName)}</div>
+          </div>`
+        )
+        .join('')}
+      <div class="hr"></div>
+      <div class="center sub">Powered by CremaStamp</div>
+    </section>`;
+}
+
+/**
+ * Triggers the native iOS AirPrint / Print Sheet (and desktop print dialog) using a clean
+ * hidden iframe so it works inside Safari/Chrome on iPhone & iPad without window.open().
+ */
+function printThermalHtmlSheet(title: string, htmlSections: string): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const existing = document.getElementById('cremastamp-thermal-print-frame');
+    if (existing) existing.remove();
+
+    const iframe = document.createElement('iframe');
+    iframe.id = 'cremastamp-thermal-print-frame';
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '1px';
+    iframe.style.height = '1px';
+    iframe.style.border = '0';
+    iframe.style.opacity = '0';
+    iframe.style.pointerEvents = 'none';
+    document.body.appendChild(iframe);
+
+    const doc = iframe.contentDocument || iframe.contentWindow?.document;
+    if (!doc) {
+      iframe.remove();
+      return false;
+    }
+
+    const fullHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(title)}</title>
+  <style>
+    @page { size: 58mm auto; margin: 0; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #fff;
+      color: #000;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.35;
+      width: 58mm;
+    }
+    .ticket {
+      width: 54mm;
+      margin: 0 auto;
+      padding: 3mm 1mm 6mm;
+      page-break-after: always;
+      break-after: page;
+    }
+    .ticket:last-child {
+      page-break-after: auto;
+      break-after: auto;
+    }
+    .center { text-align: center; }
+    .bold { font-weight: 700; }
+    .title { font-size: 13px; margin-bottom: 1mm; }
+    .total { font-size: 13px; }
+    .sub { font-size: 9.5px; color: #222; }
+    .mt { margin-top: 2mm; }
+    .hr { border-top: 1px dashed #000; margin: 2mm 0; }
+    .hr-thin { border-top: 1px dotted #444; margin: 1.2mm 0; }
+    .row { display: flex; justify-content: space-between; align-items: flex-start; gap: 2mm; }
+    .row-wrap { margin-bottom: 1.2mm; }
+    .item { margin-bottom: 1.2mm; }
+  </style>
+</head>
+<body>${htmlSections}</body>
+</html>`;
+
+    doc.open();
+    doc.write(fullHtml);
+    doc.close();
+
+    window.setTimeout(() => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } catch {
+        // ignore print sheet abort errors
+      }
+      window.setTimeout(() => {
+        iframe.remove();
+      }, 60_000);
+    }, 120);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function sendBytesToConnectedPrinter(
   bytes: Uint8Array,
   configuredMode: PrinterMode = 'none'
 ): Promise<'bluetooth' | 'usb' | null> {
   const tryBt = async (): Promise<'bluetooth' | null> => {
     if (!(btDevice?.gatt?.connected && btCharacteristic)) return null;
-    // BLE writes must be chunked (~100 bytes) for universal 2-inch thermal printer compatibility
-    const chunkSize = 100;
+    // iOS/Bluefy BLE default MTU is 20 bytes; Android/desktop handle 100-byte chunks safely
+    const onIos = isIosDevice();
+    const chunkSize = onIos ? 20 : 100;
+    const pauseMs = onIos ? 25 : 15;
     for (let i = 0; i < bytes.length; i += chunkSize) {
       const slice = bytes.slice(i, i + chunkSize);
       if (
@@ -641,7 +981,7 @@ async function sendBytesToConnectedPrinter(
         await btCharacteristic.writeValue(slice);
       }
       if (i + chunkSize < bytes.length && bytes.length > chunkSize) {
-        await new Promise((resolve) => setTimeout(resolve, 15));
+        await new Promise((resolve) => setTimeout(resolve, pauseMs));
       }
     }
     return 'bluetooth';
@@ -663,10 +1003,14 @@ export async function printKotSmart(
   order: Order,
   cafe: Cafe,
   configuredMode: PrinterMode = 'none'
-): Promise<'bluetooth' | 'usb' | 'pdf'> {
+): Promise<'bluetooth' | 'usb' | 'airprint' | 'pdf'> {
   const bytes = encodeEscPosKot(order, cafe);
   const hw = await sendBytesToConnectedPrinter(bytes, configuredMode);
   if (hw) return hw;
+
+  if (isIosDevice() && printThermalHtmlSheet(`KOT-${order.kotNumber || order.orderNumber}`, buildKotHtmlFragment(order, cafe))) {
+    return 'airprint';
+  }
 
   // Fallback: instant 58mm thermal PDF preview/print dialog
   printThermalKot(order, cafe);
@@ -677,14 +1021,61 @@ export async function printBillSmart(
   order: Order,
   cafe: Cafe,
   settings?: CafeSettings
-): Promise<'bluetooth' | 'usb' | 'pdf'> {
+): Promise<'bluetooth' | 'usb' | 'airprint' | 'pdf'> {
   const bytes = encodeEscPosBill(order, cafe, settings);
   const hw = await sendBytesToConnectedPrinter(bytes, settings?.printerMode || 'none');
   if (hw) return hw;
 
+  if (isIosDevice() && printThermalHtmlSheet(`Bill-${order.orderNumber}`, buildBillHtmlFragment(order, cafe, settings))) {
+    return 'airprint';
+  }
+
   // Fallback: instant 58mm thermal bill PDF preview/print dialog
   printThermalBill(order, cafe, settings);
   return 'pdf';
+}
+
+export async function printBillAndKotSmart(
+  order: Order,
+  cafe: Cafe,
+  settings?: CafeSettings
+): Promise<{
+  billMethod: 'bluetooth' | 'usb' | 'airprint' | 'pdf';
+  kotMethod: 'bluetooth' | 'usb' | 'airprint' | 'pdf';
+}> {
+  const billBytes = encodeEscPosBill(order, cafe, settings);
+  const billHw = await sendBytesToConnectedPrinter(billBytes, settings?.printerMode || 'none');
+
+  if (billHw) {
+    // Pause slightly between Bill and KOT jobs so BLE/USB printer buffers never merge or drop bytes
+    await new Promise((resolve) => setTimeout(resolve, isIosDevice() ? 300 : 180));
+    const kotBytes = encodeEscPosKot(order, cafe);
+    const kotHw = await sendBytesToConnectedPrinter(kotBytes, settings?.printerMode || 'none');
+    if (kotHw) {
+      return { billMethod: billHw, kotMethod: kotHw };
+    }
+    if (isIosDevice() && printThermalHtmlSheet(`KOT-${order.kotNumber || order.orderNumber}`, buildKotHtmlFragment(order, cafe))) {
+      return { billMethod: billHw, kotMethod: 'airprint' };
+    }
+    printThermalKot(order, cafe);
+    return { billMethod: billHw, kotMethod: 'pdf' };
+  }
+
+  // On iOS Safari/Chrome without Bluefy BLE, combine Bill + KOT into ONE 2-page print sheet
+  // so the second print() call never cancels the first iOS AirPrint dialog!
+  if (
+    isIosDevice() &&
+    printThermalHtmlSheet(
+      `Bill-KOT-${order.orderNumber}`,
+      `${buildBillHtmlFragment(order, cafe, settings)}${buildKotHtmlFragment(order, cafe)}`
+    )
+  ) {
+    return { billMethod: 'airprint', kotMethod: 'airprint' };
+  }
+
+  printThermalBill(order, cafe, settings);
+  printThermalKot(order, cafe);
+  return { billMethod: 'pdf', kotMethod: 'pdf' };
 }
 
 export async function printOrderRegisterSmart(
@@ -692,10 +1083,20 @@ export async function printOrderRegisterSmart(
   cafe: Cafe,
   settings?: CafeSettings,
   filterLabel = 'All'
-): Promise<'bluetooth' | 'usb' | 'pdf'> {
+): Promise<'bluetooth' | 'usb' | 'airprint' | 'pdf'> {
   const bytes = encodeEscPosRegister(orders, cafe, settings, filterLabel);
   const hw = await sendBytesToConnectedPrinter(bytes, settings?.printerMode || 'none');
   if (hw) return hw;
+
+  if (
+    isIosDevice() &&
+    printThermalHtmlSheet(
+      `Register-${cafe.id}`,
+      buildRegisterHtmlFragment(orders, cafe, settings, filterLabel)
+    )
+  ) {
+    return 'airprint';
+  }
 
   // Fallback: instant 58mm thermal register PDF preview/print dialog
   printThermalRegisterPdf(orders, cafe, settings, filterLabel);

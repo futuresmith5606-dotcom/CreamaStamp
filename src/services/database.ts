@@ -1656,3 +1656,162 @@ export const dbHelpers = {
   saveStaff: (stf: StaffMember) => saveDocument('staffMembers', stf.id, stf),
   deleteStaff: (id: string) => removeDocument('staffMembers', id),
 };
+
+export interface ResetCafeDataOptions {
+  clearOrdersAndLoyalty?: boolean;
+  clearFinancials?: boolean;
+  clearInventoryHistory?: boolean;
+}
+
+export interface ResetCafeDataResult {
+  deletedCounts: Record<string, number>;
+  totalDeleted: number;
+  unlinkedCustomers: number;
+  inventoryLogsCleared: number;
+  failedCollections: string[];
+  errorMessage?: string;
+}
+
+/**
+ * Safely resets operational/activity records for ONE cafe ONLY.
+ * Strictly preserves: cafes (profile & QR), users (login), cafeSettings,
+ * categories, menuItems, reviewSuggestions, loyaltyRewards, subscriptions,
+ * staffMembers, suppliers, and inventory item definitions/stock counts.
+ */
+export async function resetCafeActivityData(
+  cafeId: string,
+  options: ResetCafeDataOptions = {}
+): Promise<ResetCafeDataResult> {
+  const cleanCafeId = (cafeId || '').trim();
+  if (!cleanCafeId) {
+    throw new Error('Missing cafe ID — reset cancelled for safety.');
+  }
+
+  const clearOrdersAndLoyalty = options.clearOrdersAndLoyalty !== false;
+  const clearFinancials = options.clearFinancials !== false;
+  const clearInventoryHistory = Boolean(options.clearInventoryHistory);
+
+  const targetCollections: CollectionName[] = [];
+  if (clearOrdersAndLoyalty) {
+    targetCollections.push(
+      'orders',
+      'loyaltyCards',
+      'stampRequests',
+      'redemptions',
+      'redemptionRequests',
+      'notifications'
+    );
+  }
+  if (clearFinancials) {
+    targetCollections.push('payments', 'expenses', 'purchases');
+  }
+
+  const deletedCounts: Record<string, number> = {};
+  const failedCollections: string[] = [];
+  let totalDeleted = 0;
+  let firstErrorMsg = '';
+
+  const deleteInChunks = async (colName: CollectionName) => {
+    try {
+      const rows = (await fetchCollection(colName, cleanCafeId)) as unknown as {
+        id: string;
+        cafeId?: string;
+      }[];
+      // Defensive double-check in memory so another cafe's record can never be deleted
+      const scopedRows = rows.filter((r) => r && r.id && r.cafeId === cleanCafeId);
+      if (scopedRows.length === 0) {
+        deletedCounts[colName] = 0;
+        return;
+      }
+
+      let colDeleted = 0;
+      let colFailed = false;
+      const chunkSize = 12;
+      for (let i = 0; i < scopedRows.length; i += chunkSize) {
+        const chunk = scopedRows.slice(i, i + chunkSize);
+        const results = await Promise.allSettled(
+          chunk.map((item) => removeDocument(colName, item.id))
+        );
+        for (const res of results) {
+          if (res.status === 'fulfilled') {
+            colDeleted += 1;
+          } else {
+            colFailed = true;
+            if (!firstErrorMsg) {
+              firstErrorMsg =
+                res.reason instanceof Error ? res.reason.message : String(res.reason || '');
+            }
+          }
+        }
+      }
+      deletedCounts[colName] = colDeleted;
+      totalDeleted += colDeleted;
+      if (colFailed) {
+        failedCollections.push(colName);
+      }
+    } catch (err) {
+      failedCollections.push(colName);
+      if (!firstErrorMsg) {
+        firstErrorMsg = err instanceof Error ? err.message : String(err || '');
+      }
+    }
+  };
+
+  for (const col of targetCollections) {
+    await deleteInChunks(col);
+  }
+
+  // Unlink this cafeId from shared customer savedCafeIds (never delete global customer accounts)
+  let unlinkedCustomers = 0;
+  if (clearOrdersAndLoyalty) {
+    try {
+      const allCustomers = await fetchCollection('customers');
+      const linked = allCustomers.filter(
+        (c) => Array.isArray(c.savedCafeIds) && c.savedCafeIds.includes(cleanCafeId)
+      );
+      const chunkSize = 10;
+      for (let i = 0; i < linked.length; i += chunkSize) {
+        const chunk = linked.slice(i, i + chunkSize);
+        const results = await Promise.allSettled(
+          chunk.map((c) =>
+            patchDocument('customers', c.id, {
+              savedCafeIds: c.savedCafeIds.filter((id) => id !== cleanCafeId),
+              updatedAt: new Date().toISOString(),
+            })
+          )
+        );
+        unlinkedCustomers += results.filter((r) => r.status === 'fulfilled').length;
+      }
+    } catch {
+      // Non-fatal: dashboard customer lists are derived from orders & loyaltyCards
+    }
+  }
+
+  let inventoryLogsCleared = 0;
+  if (clearInventoryHistory) {
+    try {
+      const items = await fetchCollection('inventory', cleanCafeId);
+      const scoped = items.filter((item) => item.cafeId === cleanCafeId && item.history?.length);
+      const results = await Promise.allSettled(
+        scoped.map((item) =>
+          patchDocument('inventory', item.id, {
+            history: [],
+            updatedAt: new Date().toISOString(),
+          })
+        )
+      );
+      inventoryLogsCleared = results.filter((r) => r.status === 'fulfilled').length;
+    } catch {
+      failedCollections.push('inventoryHistory');
+    }
+  }
+
+  return {
+    deletedCounts,
+    totalDeleted,
+    unlinkedCustomers,
+    inventoryLogsCleared,
+    failedCollections,
+    errorMessage: firstErrorMsg || undefined,
+  };
+}
