@@ -117,6 +117,10 @@ export const OwnerKotPanel: React.FC<OwnerKotPanelProps> = ({
 
   const printerLabel = printerState.connected
     ? `Connected (${printerState.mode.toUpperCase()}: ${printerState.deviceName})`
+    : printerState.reconnecting
+    ? `Reconnecting to ${printerState.deviceName || 'Bluetooth Printer'}...`
+    : printerState.canQuickReconnect
+    ? `Auto-reconnect ready (${printerState.deviceName || settings.printerName || 'Bluetooth Printer'})`
     : settings.printerMode === 'bluetooth'
     ? 'Bluetooth Printer (Not Paired)'
     : settings.printerMode === 'usb'

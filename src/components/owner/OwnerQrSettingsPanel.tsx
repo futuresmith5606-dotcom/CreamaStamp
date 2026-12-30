@@ -56,6 +56,7 @@ import {
   getPrinterCapabilityStatus,
   printBillSmart,
   printKotSmart,
+  reconnectBluetoothPrinter,
   subscribePrinterState,
   type ActivePrinterState,
 } from '../../lib/printer';
@@ -282,9 +283,28 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
         printerMode: 'bluetooth',
         printerName: st.deviceName,
       });
-      onToast(`Connected Bluetooth printer: ${st.deviceName}`);
+      onToast(`Connected Bluetooth printer: ${st.deviceName} (Auto-reconnect enabled)`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Bluetooth connection failed', 'error');
+    } finally {
+      setPrinterBusy(false);
+    }
+  };
+
+  const handleQuickReconnectBluetooth = async () => {
+    setPrinterBusy(true);
+    try {
+      const st = await reconnectBluetoothPrinter();
+      if (st?.connected) {
+        onToast(`Reconnected Bluetooth printer: ${st.deviceName}`);
+      } else {
+        onToast(
+          'Could not reach printer yet. Make sure it is powered on and close by, or tap Connect Bluetooth Printer.',
+          'error'
+        );
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Bluetooth reconnect failed', 'error');
     } finally {
       setPrinterBusy(false);
     }
@@ -981,7 +1001,11 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
               </h4>
               <p className="text-xs text-[#8B654B]">
                 {activePrinter.connected
-                  ? `Connected via ${activePrinter.mode.toUpperCase()}: ${activePrinter.deviceName}`
+                  ? `Connected via ${activePrinter.mode.toUpperCase()}: ${activePrinter.deviceName}${activePrinter.mode === 'bluetooth' ? ' (Auto-reconnect active)' : ''}`
+                  : activePrinter.reconnecting
+                  ? `Reconnecting to ${activePrinter.deviceName || 'Bluetooth printer'}...`
+                  : activePrinter.canQuickReconnect
+                  ? `Paused: ${activePrinter.deviceName || printerName || 'Bluetooth printer'} — auto-reconnects when printing or tap Reconnect Now.`
                   : 'Connect a Bluetooth or USB ESC/POS thermal printer, or use No Printer (PDF mode).'}
               </p>
             </div>
@@ -1135,6 +1159,17 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {!activePrinter.connected && activePrinter.canQuickReconnect && (
+              <button
+                type="button"
+                disabled={printerBusy || activePrinter.reconnecting}
+                onClick={handleQuickReconnectBluetooth}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2E6F4E] text-white text-xs font-semibold hover:bg-[#23593D] disabled:opacity-50 cursor-pointer"
+              >
+                <Bluetooth className="w-3.5 h-3.5" />
+                {activePrinter.reconnecting ? 'Reconnecting...' : 'Reconnect Now'}
+              </button>
+            )}
             <button
               type="button"
               disabled={printerBusy}
@@ -1143,7 +1178,7 @@ export const OwnerQrSettingsPanel: React.FC<OwnerQrSettingsPanelProps> = ({
             >
               <Bluetooth className="w-3.5 h-3.5" />
               {activePrinter.connected && activePrinter.mode === 'bluetooth'
-                ? `Reconnect Bluetooth`
+                ? `Pair Different Bluetooth`
                 : 'Connect Bluetooth Printer'}
             </button>
             <button

@@ -10,6 +10,9 @@ export interface ActivePrinterState {
   connected: boolean;
   mode: PrinterMode;
   deviceName: string;
+  reconnecting?: boolean;
+  canQuickReconnect?: boolean;
+  lastError?: string;
 }
 
 interface UsbEndpointLike {
@@ -51,8 +54,10 @@ interface BleServerLike {
 }
 
 interface BleDeviceLike {
+  id?: string;
   name?: string;
   addEventListener?: (event: string, listener: () => void) => void;
+  removeEventListener?: (event: string, listener: () => void) => void;
   gatt?: {
     connected: boolean;
     connect: () => Promise<BleServerLike>;
@@ -60,12 +65,109 @@ interface BleDeviceLike {
   };
 }
 
+// Expanded ESC/POS thermal printer BLE service UUIDs (Xprinter, Goojprt, Munbyn, RPP02N, PT-210, Rongta, etc.)
+const COMMON_BLE_SERVICES = [
+  '000018f0-0000-1000-8000-00805f9b34fb',
+  'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455',
+  '0000ff00-0000-1000-8000-00805f9b34fb',
+  '0000ffe0-0000-1000-8000-00805f9b34fb',
+  '0000fff0-0000-1000-8000-00805f9b34fb',
+  '0000fee7-0000-1000-8000-00805f9b34fb',
+  '0000ae30-0000-1000-8000-00805f9b34fb',
+  '0000e0ff-0000-1000-8000-00805f9b34fb',
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
+  '0000180f-0000-1000-8000-00805f9b34fb',
+  '0000180a-0000-1000-8000-00805f9b34fb',
+];
+
+const LAST_BT_STORAGE_KEY = 'cremastamp_last_bt_printer';
+const RECONNECT_BACKOFF_MS = [800, 1500, 3000, 5000, 8000, 12000];
+const HEALTH_CHECK_INTERVAL_MS = 10_000;
+
 let btDevice: BleDeviceLike | null = null;
 let btCharacteristic: BleCharacteristicLike | null = null;
+let btPreferWriteWithResponse = false;
+let userDisconnectedBt = false;
+let btReconnecting = false;
+let btReconnectTimer: number | null = null;
+let btReconnectAttempt = 0;
+let btReconnectPromise: Promise<boolean> | null = null;
+let btLastError = '';
+let btWakeListenersBound = false;
+let btHealthTimer: number | null = null;
+let btAutoRestoreAttempted = false;
+const btDisconnectHandlerAttached = new WeakSet<BleDeviceLike>();
+
 let usbDevice: UsbDeviceLike | null = null;
 let usbEndpointNumber: number | null = null;
 
+// Serializes all BLE/USB writes so back-to-back Bill + KOT jobs never interleave bytes
+let hardwareWriteQueue: Promise<unknown> = Promise.resolve();
+
 const listeners = new Set<(state: ActivePrinterState) => void>();
+
+function saveLastBtMeta(device: BleDeviceLike) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      LAST_BT_STORAGE_KEY,
+      JSON.stringify({ id: device.id || '', name: device.name || '' })
+    );
+  } catch {
+    // ignore storage errors (private mode / quota)
+  }
+}
+
+function readLastBtMeta(): { id: string; name: string } | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(LAST_BT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { id?: string; name?: string };
+    return { id: String(parsed?.id || ''), name: String(parsed?.name || '') };
+  } catch {
+    return null;
+  }
+}
+
+function clearLastBtMeta() {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(LAST_BT_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function clearReconnectTimer() {
+  if (btReconnectTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(btReconnectTimer);
+    btReconnectTimer = null;
+  }
+}
+
+function startHealthTimer() {
+  if (btHealthTimer !== null || typeof window === 'undefined') return;
+  btHealthTimer = window.setInterval(() => {
+    if (!btDevice || userDisconnectedBt) {
+      stopHealthTimer();
+      return;
+    }
+    if (!btDevice.gatt?.connected || !btCharacteristic) {
+      if (!btReconnecting && btReconnectTimer === null) {
+        void reconnectBluetoothDeviceInternal(true);
+      }
+    }
+  }, HEALTH_CHECK_INTERVAL_MS);
+}
+
+function stopHealthTimer() {
+  if (btHealthTimer !== null && typeof window !== 'undefined') {
+    window.clearInterval(btHealthTimer);
+    btHealthTimer = null;
+  }
+}
 
 function notifyListeners() {
   const snap = getActivePrinterState();
@@ -75,6 +177,11 @@ function notifyListeners() {
 export function subscribePrinterState(fn: (state: ActivePrinterState) => void): () => void {
   listeners.add(fn);
   fn(getActivePrinterState());
+  bindWakeListeners();
+  if (!btAutoRestoreAttempted) {
+    btAutoRestoreAttempted = true;
+    void tryAutoRestoreBluetoothPrinter();
+  }
   return () => listeners.delete(fn);
 }
 
@@ -84,6 +191,8 @@ export function getActivePrinterState(): ActivePrinterState {
       connected: true,
       mode: 'bluetooth',
       deviceName: btDevice.name || 'Bluetooth Thermal Printer',
+      reconnecting: false,
+      canQuickReconnect: false,
     };
   }
   if (usbDevice?.opened && usbEndpointNumber !== null) {
@@ -93,12 +202,28 @@ export function getActivePrinterState(): ActivePrinterState {
       deviceName:
         [usbDevice.manufacturerName, usbDevice.productName].filter(Boolean).join(' ') ||
         'USB Thermal Printer',
+      reconnecting: false,
+      canQuickReconnect: false,
     };
   }
+  if (btDevice && !userDisconnectedBt) {
+    return {
+      connected: false,
+      mode: 'bluetooth',
+      deviceName: btDevice.name || 'Bluetooth Thermal Printer',
+      reconnecting: btReconnecting,
+      canQuickReconnect: true,
+      lastError: btLastError || undefined,
+    };
+  }
+  const saved = readLastBtMeta();
   return {
     connected: false,
     mode: 'none',
     deviceName: '',
+    reconnecting: btReconnecting,
+    canQuickReconnect: Boolean(saved?.id || saved?.name) && canUseGetDevices(),
+    lastError: btLastError || undefined,
   };
 }
 
@@ -214,66 +339,17 @@ function formatHardwareError(err: unknown, channel: 'Bluetooth' | 'USB'): Error 
   return err instanceof Error ? err : new Error(`${channel} connection failed.`);
 }
 
-export async function connectBluetoothPrinter(): Promise<ActivePrinterState> {
-  if (!isWebBluetoothSupported()) {
-    if (isIosDevice()) {
-      throw new Error(
-        'Apple disables Web Bluetooth inside Safari and Chrome on iPhone/iPad. For direct Bluetooth printing on iOS, open this link in the free "Bluefy" browser from the App Store — or keep using Safari/Chrome where Bills, KOTs & Register open the iOS Print Sheet (AirPrint / Printer App).'
-      );
-    }
-    throw new Error(
-      'Web Bluetooth is not supported in this browser. Open CremaStamp in Chrome/Edge on desktop or Android (or Bluefy on iOS) to pair a Bluetooth thermal printer.'
-    );
-  }
-  if (!isBluetoothAllowedByPolicy()) {
-    throw new Error(
-      'Bluetooth access is blocked inside this embedded preview frame. Open CremaStamp directly in a new browser tab to pair your Bluetooth thermal printer.'
-    );
-  }
-
+function canUseGetDevices(): boolean {
+  if (typeof navigator === 'undefined') return false;
   const nav = navigator as unknown as {
-    bluetooth: {
-      requestDevice: (opts: Record<string, unknown>) => Promise<BleDeviceLike>;
-    };
+    bluetooth?: { getDevices?: () => Promise<BleDeviceLike[]> };
   };
+  return typeof nav.bluetooth?.getDevices === 'function';
+}
 
-  // Expanded ESC/POS thermal printer BLE service UUIDs (Xprinter, Goojprt, Munbyn, RPP02N, PT-210, Rongta, etc.)
-  const commonServices = [
-    '000018f0-0000-1000-8000-00805f9b34fb',
-    'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
-    '49535343-fe7d-4ae5-8fa9-9fafd205e455',
-    '0000ff00-0000-1000-8000-00805f9b34fb',
-    '0000ffe0-0000-1000-8000-00805f9b34fb',
-    '0000fff0-0000-1000-8000-00805f9b34fb',
-    '0000fee7-0000-1000-8000-00805f9b34fb',
-    '0000ae30-0000-1000-8000-00805f9b34fb',
-    '0000e0ff-0000-1000-8000-00805f9b34fb',
-    '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
-    '0000180f-0000-1000-8000-00805f9b34fb',
-    '0000180a-0000-1000-8000-00805f9b34fb',
-  ];
-
-  let device: BleDeviceLike;
-  try {
-    device = await nav.bluetooth.requestDevice({
-      acceptAllDevices: true,
-      optionalServices: commonServices,
-    });
-  } catch (err) {
-    throw formatHardwareError(err, 'Bluetooth');
-  }
-
-  if (!device.gatt) {
-    throw new Error('Selected Bluetooth device does not support GATT serial printing.');
-  }
-
-  let server: BleServerLike;
-  try {
-    server = await device.gatt.connect();
-  } catch (err) {
-    throw formatHardwareError(err, 'Bluetooth');
-  }
-
+async function discoverWritableCharacteristic(
+  server: BleServerLike
+): Promise<BleCharacteristicLike | null> {
   // Some iOS Bluefy builds need explicit per-UUID lookup if getPrimaryServices() returns empty or fails
   let services: BleServiceLike[] = [];
   try {
@@ -283,7 +359,7 @@ export async function connectBluetoothPrinter(): Promise<ActivePrinterState> {
   }
 
   if (services.length === 0 && server.getPrimaryService) {
-    for (const uuid of commonServices) {
+    for (const uuid of COMMON_BLE_SERVICES) {
       try {
         const svc = await server.getPrimaryService(uuid);
         if (svc) services.push(svc);
@@ -314,10 +390,202 @@ export async function connectBluetoothPrinter(): Promise<ActivePrinterState> {
     }
   }
 
-  const chosen = writable || fallbackWritable;
+  return writable || fallbackWritable;
+}
+
+function attachDisconnectListener(device: BleDeviceLike) {
+  if (btDisconnectHandlerAttached.has(device)) return;
+  btDisconnectHandlerAttached.add(device);
+  device.addEventListener?.('gattserverdisconnected', () => {
+    if (btDevice !== device) return;
+    btCharacteristic = null;
+    if (userDisconnectedBt) {
+      notifyListeners();
+      return;
+    }
+    // Keep btDevice intact so silent auto-reconnect & pre-print reconnect work without re-pairing!
+    notifyListeners();
+    scheduleAutoReconnect();
+  });
+}
+
+function scheduleAutoReconnect() {
+  if (!btDevice || userDisconnectedBt || typeof window === 'undefined') return;
+  if (btReconnectTimer !== null || btReconnectPromise) return;
+  if (btReconnectAttempt >= RECONNECT_BACKOFF_MS.length) {
+    // Stop aggressive retries after exhausting backoff; health check, tab wake, or next Print still retries!
+    btLastError = 'Printer link paused. Keep printer powered on — it will reconnect automatically when you print or tap Reconnect Now.';
+    notifyListeners();
+    return;
+  }
+  const delay = RECONNECT_BACKOFF_MS[btReconnectAttempt];
+  btReconnectAttempt += 1;
+  btReconnectTimer = window.setTimeout(() => {
+    btReconnectTimer = null;
+    if (!btDevice || userDisconnectedBt || btDevice.gatt?.connected) return;
+    void reconnectBluetoothDeviceInternal(true);
+  }, delay);
+}
+
+function bindWakeListeners() {
+  if (btWakeListenersBound || typeof window === 'undefined') return;
+  btWakeListenersBound = true;
+  const triggerWakeReconnect = () => {
+    if (!btDevice || userDisconnectedBt) return;
+    if (btDevice.gatt?.connected && btCharacteristic) return;
+    // Reset backoff when owner actively returns to the app/tab
+    btReconnectAttempt = 0;
+    clearReconnectTimer();
+    void reconnectBluetoothDeviceInternal(true);
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') triggerWakeReconnect();
+  });
+  window.addEventListener('focus', triggerWakeReconnect);
+  window.addEventListener('online', triggerWakeReconnect);
+}
+
+async function resolveRememberedBtDevice(): Promise<BleDeviceLike | null> {
+  if (btDevice) return btDevice;
+  if (!canUseGetDevices()) return null;
+  try {
+    const nav = navigator as unknown as {
+      bluetooth: { getDevices: () => Promise<BleDeviceLike[]> };
+    };
+    const devices = await nav.bluetooth.getDevices();
+    if (!devices || devices.length === 0) return null;
+    const saved = readLastBtMeta();
+    const matched =
+      (saved?.id && devices.find((d) => d.id && d.id === saved.id)) ||
+      (saved?.name && devices.find((d) => d.name && d.name === saved.name)) ||
+      devices[0];
+    return matched || null;
+  } catch {
+    return null;
+  }
+}
+
+async function tryAutoRestoreBluetoothPrinter(): Promise<void> {
+  if (btDevice || userDisconnectedBt || !isWebBluetoothSupported() || !isBluetoothAllowedByPolicy()) {
+    return;
+  }
+  const saved = readLastBtMeta();
+  if (!saved) return;
+  const device = await resolveRememberedBtDevice();
+  if (!device?.gatt) return;
+  btDevice = device;
+  attachDisconnectListener(device);
+  await reconnectBluetoothDeviceInternal(true);
+}
+
+async function reconnectBluetoothDeviceInternal(silent = false): Promise<boolean> {
+  if (btReconnectPromise) return btReconnectPromise;
+
+  const task = async (): Promise<boolean> => {
+    if (userDisconnectedBt && silent) return false;
+    const target = await resolveRememberedBtDevice();
+    if (!target?.gatt) {
+      return false;
+    }
+
+    btDevice = target;
+    attachDisconnectListener(target);
+    userDisconnectedBt = false;
+    btReconnecting = true;
+    btLastError = '';
+    notifyListeners();
+
+    try {
+      const server = await target.gatt.connect();
+      const chosen = await discoverWritableCharacteristic(server);
+      if (!chosen) {
+        throw new Error(
+          'Reconnected, but no writable thermal printer characteristic was found.'
+        );
+      }
+      btCharacteristic = chosen;
+      btReconnectAttempt = 0;
+      btLastError = '';
+      clearReconnectTimer();
+      saveLastBtMeta(target);
+      startHealthTimer();
+      return true;
+    } catch (err) {
+      btCharacteristic = null;
+      const msg = formatHardwareError(err, 'Bluetooth').message;
+      btLastError = msg;
+      if (silent && !userDisconnectedBt) {
+        scheduleAutoReconnect();
+      }
+      return false;
+    } finally {
+      btReconnecting = false;
+      btReconnectPromise = null;
+      notifyListeners();
+    }
+  };
+
+  btReconnectPromise = task();
+  return btReconnectPromise;
+}
+
+export async function reconnectBluetoothPrinter(): Promise<ActivePrinterState | null> {
+  btReconnectAttempt = 0;
+  clearReconnectTimer();
+  userDisconnectedBt = false;
+  const ok = await reconnectBluetoothDeviceInternal(false);
+  if (!ok) return null;
+  return getActivePrinterState();
+}
+
+export async function connectBluetoothPrinter(): Promise<ActivePrinterState> {
+  if (!isWebBluetoothSupported()) {
+    if (isIosDevice()) {
+      throw new Error(
+        'Apple disables Web Bluetooth inside Safari and Chrome on iPhone/iPad. For direct Bluetooth printing on iOS, open this link in the free "Bluefy" browser from the App Store — or keep using Safari/Chrome where Bills, KOTs & Register open the iOS Print Sheet (AirPrint / Printer App).'
+      );
+    }
+    throw new Error(
+      'Web Bluetooth is not supported in this browser. Open CremaStamp in Chrome/Edge on desktop or Android (or Bluefy on iOS) to pair a Bluetooth thermal printer.'
+    );
+  }
+  if (!isBluetoothAllowedByPolicy()) {
+    throw new Error(
+      'Bluetooth access is blocked inside this embedded preview frame. Open CremaStamp directly in a new browser tab to pair your Bluetooth thermal printer.'
+    );
+  }
+
+  const nav = navigator as unknown as {
+    bluetooth: {
+      requestDevice: (opts: Record<string, unknown>) => Promise<BleDeviceLike>;
+    };
+  };
+
+  let device: BleDeviceLike;
+  try {
+    device = await nav.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: COMMON_BLE_SERVICES,
+    });
+  } catch (err) {
+    throw formatHardwareError(err, 'Bluetooth');
+  }
+
+  if (!device.gatt) {
+    throw new Error('Selected Bluetooth device does not support GATT serial printing.');
+  }
+
+  let server: BleServerLike;
+  try {
+    server = await device.gatt.connect();
+  } catch (err) {
+    throw formatHardwareError(err, 'Bluetooth');
+  }
+
+  const chosen = await discoverWritableCharacteristic(server);
   if (!chosen) {
     try {
-      device.gatt.disconnect();
+      if (device !== btDevice) device.gatt.disconnect();
     } catch {
       // ignore
     }
@@ -326,16 +594,36 @@ export async function connectBluetoothPrinter(): Promise<ActivePrinterState> {
     );
   }
 
-  await disconnectPrinter();
+  // Only tear down the previous device if switching to a DIFFERENT printer or away from USB
+  if (usbDevice?.opened) {
+    try {
+      await usbDevice.close();
+    } catch {
+      // ignore
+    }
+    usbDevice = null;
+    usbEndpointNumber = null;
+  }
+  if (btDevice && btDevice !== device && btDevice.gatt?.connected) {
+    try {
+      btDevice.gatt.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+
+  clearReconnectTimer();
+  userDisconnectedBt = false;
+  btReconnectAttempt = 0;
+  btReconnecting = false;
+  btLastError = '';
+  btPreferWriteWithResponse = false;
   btDevice = device;
   btCharacteristic = chosen;
-  device.addEventListener?.('gattserverdisconnected', () => {
-    if (btDevice === device) {
-      btDevice = null;
-      btCharacteristic = null;
-      notifyListeners();
-    }
-  });
+  saveLastBtMeta(device);
+  attachDisconnectListener(device);
+  bindWakeListeners();
+  startHealthTimer();
   notifyListeners();
   return getActivePrinterState();
 }
@@ -395,6 +683,14 @@ export async function connectUsbPrinter(): Promise<ActivePrinterState> {
 }
 
 export async function disconnectPrinter(): Promise<void> {
+  userDisconnectedBt = true;
+  clearReconnectTimer();
+  stopHealthTimer();
+  btReconnectAttempt = 0;
+  btReconnecting = false;
+  btLastError = '';
+  btPreferWriteWithResponse = false;
+
   if (btDevice?.gatt?.connected) {
     try {
       btDevice.gatt.disconnect();
@@ -404,6 +700,7 @@ export async function disconnectPrinter(): Promise<void> {
   }
   btDevice = null;
   btCharacteristic = null;
+  clearLastBtMeta();
 
   if (usbDevice?.opened) {
     try {
@@ -960,43 +1257,109 @@ function printThermalHtmlSheet(title: string, htmlSections: string): boolean {
   }
 }
 
+async function writeSingleBleChunk(
+  slice: Uint8Array<ArrayBuffer>,
+  allowReconnect = true
+): Promise<boolean> {
+  const attemptWrite = async (char: BleCharacteristicLike): Promise<void> => {
+    const canNoResp = Boolean(
+      char.properties?.writeWithoutResponse && char.writeValueWithoutResponse
+    );
+    const canWithResp = Boolean(char.properties?.write);
+    if (!btPreferWriteWithResponse && canNoResp && char.writeValueWithoutResponse) {
+      await char.writeValueWithoutResponse(slice);
+    } else if (canWithResp) {
+      await char.writeValue(slice);
+    } else if (char.writeValueWithoutResponse) {
+      await char.writeValueWithoutResponse(slice);
+    } else {
+      await char.writeValue(slice);
+    }
+  };
+
+  try {
+    if (!btCharacteristic || !btDevice?.gatt?.connected) {
+      throw new Error('GATT disconnected');
+    }
+    await attemptWrite(btCharacteristic);
+    return true;
+  } catch {
+    // First retry: switch to writeWithResponse if supported (fixes cheap printers dropping no-response bursts)
+    if (btCharacteristic?.properties?.write && btDevice?.gatt?.connected && !btPreferWriteWithResponse) {
+      try {
+        btPreferWriteWithResponse = true;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        await btCharacteristic.writeValue(slice);
+        return true;
+      } catch {
+        // Fall through to full reconnect retry
+      }
+    }
+
+    if (!allowReconnect || userDisconnectedBt) return false;
+
+    const reconnected = await reconnectBluetoothDeviceInternal(true);
+    if (!reconnected || !btCharacteristic || !btDevice?.gatt?.connected) return false;
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await attemptWrite(btCharacteristic);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
 async function sendBytesToConnectedPrinter(
   bytes: Uint8Array,
   configuredMode: PrinterMode = 'none'
 ): Promise<'bluetooth' | 'usb' | null> {
-  const tryBt = async (): Promise<'bluetooth' | null> => {
-    if (!(btDevice?.gatt?.connected && btCharacteristic)) return null;
-    // iOS/Bluefy BLE default MTU is 20 bytes; Android/desktop handle 100-byte chunks safely
-    const onIos = isIosDevice();
-    const chunkSize = onIos ? 20 : 100;
-    const pauseMs = onIos ? 25 : 15;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      const slice = bytes.slice(i, i + chunkSize);
-      if (
-        btCharacteristic.properties?.writeWithoutResponse &&
-        btCharacteristic.writeValueWithoutResponse
-      ) {
-        await btCharacteristic.writeValueWithoutResponse(slice);
-      } else {
-        await btCharacteristic.writeValue(slice);
+  const runJob = async (): Promise<'bluetooth' | 'usb' | null> => {
+    const tryBt = async (): Promise<'bluetooth' | null> => {
+      // Auto-reconnect silently right before printing if we have a remembered BLE printer!
+      if (!userDisconnectedBt && (!btDevice?.gatt?.connected || !btCharacteristic)) {
+        const hasCandidate = Boolean(btDevice) || (Boolean(readLastBtMeta()) && canUseGetDevices());
+        if (hasCandidate) {
+          await reconnectBluetoothDeviceInternal(true);
+        }
       }
-      if (i + chunkSize < bytes.length && bytes.length > chunkSize) {
-        await new Promise((resolve) => setTimeout(resolve, pauseMs));
+      if (!(btDevice?.gatt?.connected && btCharacteristic)) return null;
+
+      // Buffer-safe BLE packet sizing prevents cheap 2-inch printers from overflowing & disconnecting
+      const onIos = isIosDevice();
+      const chunkSize = onIos ? 20 : 64;
+      const pauseMs = onIos ? 30 : 22;
+
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        const slice = bytes.slice(i, i + chunkSize);
+        const ok = await writeSingleBleChunk(slice, true);
+        if (!ok) return null;
+        if (i + chunkSize < bytes.length && bytes.length > chunkSize) {
+          await new Promise((resolve) => setTimeout(resolve, pauseMs));
+        }
       }
+      return 'bluetooth';
+    };
+
+    const tryUsb = async (): Promise<'usb' | null> => {
+      if (!(usbDevice?.opened && usbEndpointNumber !== null)) return null;
+      await usbDevice.transferOut(usbEndpointNumber, new Uint8Array(bytes));
+      return 'usb';
+    };
+
+    if (configuredMode === 'usb') {
+      return (await tryUsb()) || (await tryBt());
     }
-    return 'bluetooth';
+    return (await tryBt()) || (await tryUsb());
   };
 
-  const tryUsb = async (): Promise<'usb' | null> => {
-    if (!(usbDevice?.opened && usbEndpointNumber !== null)) return null;
-    await usbDevice.transferOut(usbEndpointNumber, new Uint8Array(bytes));
-    return 'usb';
-  };
-
-  if (configuredMode === 'usb') {
-    return (await tryUsb()) || (await tryBt());
-  }
-  return (await tryBt()) || (await tryUsb());
+  // Serialize hardware print jobs so simultaneous taps never corrupt the BLE buffer
+  const queued = hardwareWriteQueue.then(runJob, runJob);
+  hardwareWriteQueue = queued.then(
+    () => undefined,
+    () => undefined
+  );
+  return queued;
 }
 
 export async function printKotSmart(
