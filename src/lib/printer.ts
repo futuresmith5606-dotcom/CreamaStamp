@@ -1346,6 +1346,15 @@ function printThermalHtmlSheet(title: string, htmlSections: string): boolean {
       page-break-after: auto;
       break-after: auto;
     }
+    .ticket-continuous {
+      page-break-after: auto;
+      break-after: auto;
+      padding-bottom: 2mm;
+    }
+    .tear-line {
+      border-top: 1.5px dashed #000;
+      margin: 4mm 1mm;
+    }
     .center { text-align: center; }
     .bold { font-weight: 700; }
     .title { font-size: 13px; margin-bottom: 1mm; }
@@ -1604,15 +1613,22 @@ export async function printBillAndKotSmart(
   const billBytes = encodeEscPosBill(order, cafe, settings);
   const kotBytes = encodeEscPosKot(order, cafe);
 
-  // On Bluetooth printers, combine Bill + clean tear-off gap + KOT into ONE single BLE stream!
+  // On Bluetooth printers, combine Bill + crisp dashed tear line + KOT into ONE single BLE stream!
   // This prevents a second back-to-back reset/burst from overflowing cheap 58mm printer buffers.
-  const dividerBytes = new TextEncoder().encode('--------------------------------\n\n\n');
-  const combinedBytes = new Uint8Array(
-    billBytes.length + dividerBytes.length + kotBytes.length
+  let billEnd = billBytes.length;
+  while (billEnd > 0 && billBytes[billEnd - 1] === 0x0a) {
+    billEnd -= 1;
+  }
+  const trimmedBillBytes = billBytes.slice(0, billEnd);
+  const dividerBytes = new TextEncoder().encode(
+    '\n\n- - - - - - - - - - - - - - - -\n\n\n'
   );
-  combinedBytes.set(billBytes, 0);
-  combinedBytes.set(dividerBytes, billBytes.length);
-  combinedBytes.set(kotBytes, billBytes.length + dividerBytes.length);
+  const combinedBytes = new Uint8Array(
+    trimmedBillBytes.length + dividerBytes.length + kotBytes.length
+  );
+  combinedBytes.set(trimmedBillBytes, 0);
+  combinedBytes.set(dividerBytes, trimmedBillBytes.length);
+  combinedBytes.set(kotBytes, trimmedBillBytes.length + dividerBytes.length);
 
   const configuredMode = settings?.printerMode || 'none';
   const hasActiveOrSavedBt =
@@ -1642,14 +1658,15 @@ export async function printBillAndKotSmart(
     }
   }
 
-  // On iOS Safari/Chrome without Bluefy BLE, combine Bill + KOT into ONE 2-page print sheet
+  // On iOS Safari/Chrome without Bluefy BLE, combine Bill + dashed tear line + KOT into ONE print sheet
   // so the second print() call never cancels the first iOS AirPrint dialog!
+  const combinedHtml = `${buildBillHtmlFragment(order, cafe, settings).replace(
+    'class="ticket"',
+    'class="ticket ticket-continuous"'
+  )}<div class="tear-line"></div>${buildKotHtmlFragment(order, cafe)}`;
   if (
     isIosDevice() &&
-    printThermalHtmlSheet(
-      `Bill-KOT-${order.orderNumber}`,
-      `${buildBillHtmlFragment(order, cafe, settings)}${buildKotHtmlFragment(order, cafe)}`
-    )
+    printThermalHtmlSheet(`Bill-KOT-${order.orderNumber}`, combinedHtml)
   ) {
     return { billMethod: 'airprint', kotMethod: 'airprint' };
   }

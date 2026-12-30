@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type { CafeSettings, InventoryItem, Supplier } from '../../types/models';
 import { dbHelpers, generateId, patchDocument } from '../../services/database';
 import { formatDateTime, formatMoney } from '../../lib/formatters';
@@ -44,7 +44,88 @@ export const OwnerInventoryPanel: React.FC<OwnerInventoryPanelProps> = ({
   const [supPhone, setSupPhone] = useState('');
   const [supCategory, setSupCategory] = useState('Ingredients');
 
+  // Edit Stock Modal State
+  const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editCat, setEditCat] = useState('');
+  const [editUnit, setEditUnit] = useState<InventoryItem['unit']>('g');
+  const [editStock, setEditStock] = useState('');
+  const [editReorder, setEditReorder] = useState('');
+  const [editCost, setEditCost] = useState('');
+  const [editSupplierId, setEditSupplierId] = useState('');
+  const [editSaving, setEditSaving] = useState(false);
+
   const lowStock = inventory.filter((i) => i.currentStock <= i.reorderLevel);
+
+  const openEditModal = (item: InventoryItem) => {
+    setEditingItem(item);
+    setEditName(item.name);
+    setEditCat(item.category);
+    setEditUnit(item.unit);
+    setEditStock(String(item.currentStock));
+    setEditReorder(String(item.reorderLevel));
+    setEditCost(String(item.unitCost));
+    setEditSupplierId(item.supplierId || '');
+  };
+
+  const closeEditModal = () => {
+    setEditingItem(null);
+    setEditSaving(false);
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingItem || !editName.trim()) return;
+    setEditSaving(true);
+    try {
+      const nextStock = Math.max(0, Number(editStock) || 0);
+      const nextReorder = Math.max(0, Number(editReorder) || 0);
+      const nextCost = Math.max(0, Number(editCost) || 0);
+      const sup = suppliers.find((s) => s.id === editSupplierId);
+      const delta = Number((nextStock - editingItem.currentStock).toFixed(2));
+      const now = new Date().toISOString();
+      const nextHistory =
+        delta !== 0
+          ? [
+              {
+                id: generateId('sh'),
+                type: 'manual_adjustment' as const,
+                quantityDelta: delta,
+                note: `Edited stock (${editingItem.currentStock} → ${nextStock} ${editUnit})`,
+                timestamp: now,
+              },
+              ...(editingItem.history || []),
+            ].slice(0, 50)
+          : editingItem.history || [];
+
+      await patchDocument('inventory', editingItem.id, {
+        name: editName.trim(),
+        category: editCat.trim() || 'Raw Material',
+        unit: editUnit,
+        currentStock: nextStock,
+        reorderLevel: nextReorder,
+        unitCost: nextCost,
+        supplierId: sup?.id || '',
+        supplierName: sup?.name || '',
+        history: nextHistory,
+      });
+      onToast(`Updated "${editName.trim()}".`);
+      closeEditModal();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not update stock item.', 'error');
+      setEditSaving(false);
+    }
+  };
+
+  const handleDeleteItem = async (item: InventoryItem) => {
+    try {
+      await dbHelpers.deleteInventory(item.id);
+      if (editingItem?.id === item.id) closeEditModal();
+      onToast(`Deleted "${item.name}" from inventory.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not delete stock item.', 'error');
+    }
+  };
 
   const handleAddIngredient = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -249,7 +330,7 @@ export const OwnerInventoryPanel: React.FC<OwnerInventoryPanelProps> = ({
                     <th className="py-3 px-4 font-semibold text-right">Stock</th>
                     <th className="py-3 px-4 font-semibold text-right">Quick Adjust</th>
                     <th className="py-3 px-4 font-semibold text-right">Status</th>
-                    <th className="py-3 px-4 font-semibold text-right">Delete</th>
+                    <th className="py-3 px-4 font-semibold text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F2EAE0]">
@@ -306,15 +387,27 @@ export const OwnerInventoryPanel: React.FC<OwnerInventoryPanelProps> = ({
                               : 'Healthy'}
                           </span>
                         </td>
-                        <td className="py-3 px-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => dbHelpers.deleteInventory(item.id)}
-                            aria-label={`Delete ${item.name}`}
-                            className="p-1.5 text-[#9B3426] hover:bg-[#FFF5F5] rounded-lg cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(item)}
+                              aria-label={`Edit ${item.name}`}
+                              title="Edit stock"
+                              className="p-1.5 text-[#4A2E1B] hover:bg-[#FAF6F0] rounded-lg cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteItem(item)}
+                              aria-label={`Delete ${item.name}`}
+                              title="Delete stock"
+                              className="p-1.5 text-[#9B3426] hover:bg-[#FFF5F5] rounded-lg cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -580,6 +673,153 @@ export const OwnerInventoryPanel: React.FC<OwnerInventoryPanelProps> = ({
               ))
             )}
           </div>
+        </div>
+      )}
+      {editingItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          onClick={closeEditModal}
+        >
+          <form
+            onSubmit={handleSaveEdit}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white border border-[#E8DFD3] rounded-2xl p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between">
+              <h4 className="font-display text-lg font-semibold text-[#2C1E16]">
+                Edit Stock Item
+              </h4>
+              <button
+                type="button"
+                onClick={closeEditModal}
+                aria-label="Close edit dialog"
+                className="p-1.5 rounded-lg text-[#6B472E] hover:bg-[#FAF6F0] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-[#6B472E] mb-1">
+                  Ingredient Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="w-full rounded-lg border border-[#E8DFD3] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#6B472E] mb-1">
+                    Category
+                  </label>
+                  <input
+                    type="text"
+                    value={editCat}
+                    onChange={(e) => setEditCat(e.target.value)}
+                    className="w-full rounded-lg border border-[#E8DFD3] px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#6B472E] mb-1">Unit</label>
+                  <select
+                    value={editUnit}
+                    onChange={(e) => setEditUnit(e.target.value as InventoryItem['unit'])}
+                    className="w-full rounded-lg border border-[#E8DFD3] px-3 py-2 text-sm bg-white"
+                  >
+                    {['g', 'kg', 'ml', 'L', 'pcs', 'pack'].map((u) => (
+                      <option key={u} value={u}>
+                        {u}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#6B472E] mb-1">
+                    Current Stock
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    required
+                    value={editStock}
+                    onChange={(e) => setEditStock(e.target.value)}
+                    className="w-full rounded-lg border border-[#E8DFD3] px-2.5 py-2 text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#6B472E] mb-1">
+                    Min Alert
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={editReorder}
+                    onChange={(e) => setEditReorder(e.target.value)}
+                    className="w-full rounded-lg border border-[#E8DFD3] px-2.5 py-2 text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#6B472E] mb-1">
+                    Cost/{editUnit}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={editCost}
+                    onChange={(e) => setEditCost(e.target.value)}
+                    className="w-full rounded-lg border border-[#E8DFD3] px-2.5 py-2 text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#6B472E] mb-1">
+                  Supplier (optional)
+                </label>
+                <select
+                  value={editSupplierId}
+                  onChange={(e) => setEditSupplierId(e.target.value)}
+                  className="w-full rounded-lg border border-[#E8DFD3] px-3 py-2 text-sm bg-white"
+                >
+                  <option value="">No supplier assigned</option>
+                  {suppliers.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#F2EAE0]">
+              <button
+                type="button"
+                onClick={closeEditModal}
+                className="px-4 py-2 rounded-lg border border-[#E8DFD3] text-xs font-semibold text-[#4A2E1B] hover:bg-[#FAF6F0] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={editSaving}
+                className="px-4 py-2 rounded-lg bg-[#2E6F4E] text-white text-xs font-semibold hover:bg-[#23593D] disabled:opacity-50 cursor-pointer"
+              >
+                {editSaving ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
