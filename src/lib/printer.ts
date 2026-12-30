@@ -39,12 +39,15 @@ interface UsbDeviceLike {
 }
 
 interface BleCharacteristicLike {
+  uuid?: string;
   properties: { write?: boolean; writeWithoutResponse?: boolean };
   writeValue: (val: BufferSource) => Promise<void>;
+  writeValueWithResponse?: (val: BufferSource) => Promise<void>;
   writeValueWithoutResponse?: (val: BufferSource) => Promise<void>;
 }
 
 interface BleServiceLike {
+  uuid?: string;
   getCharacteristics: () => Promise<BleCharacteristicLike[]>;
 }
 
@@ -65,8 +68,9 @@ interface BleDeviceLike {
   };
 }
 
-// Expanded ESC/POS thermal printer BLE service UUIDs (Xprinter, Goojprt, Munbyn, RPP02N, PT-210, Rongta, etc.)
-const COMMON_BLE_SERVICES = [
+// Strict priority order of ESC/POS thermal printer BLE *data* services
+// (Xprinter, Goojprt, Munbyn, RPP02N, PT-210, Rongta, Epson, Star, Nordic UART, etc.)
+const PRINTER_DATA_SERVICE_PRIORITY = [
   '000018f0-0000-1000-8000-00805f9b34fb',
   'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
   '49535343-fe7d-4ae5-8fa9-9fafd205e455',
@@ -77,23 +81,46 @@ const COMMON_BLE_SERVICES = [
   '0000ae30-0000-1000-8000-00805f9b34fb',
   '0000e0ff-0000-1000-8000-00805f9b34fb',
   '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
+];
+
+const COMMON_BLE_SERVICES = [
+  ...PRINTER_DATA_SERVICE_PRIORITY,
   '0000180f-0000-1000-8000-00805f9b34fb',
   '0000180a-0000-1000-8000-00805f9b34fb',
 ];
 
+// Never bind printing output to standard metadata/system BLE services
+const IGNORED_BLE_SERVICES = new Set([
+  '00001800-0000-1000-8000-00805f9b34fb',
+  '00001801-0000-1000-8000-00805f9b34fb',
+  '00001802-0000-1000-8000-00805f9b34fb',
+  '00001803-0000-1000-8000-00805f9b34fb',
+  '0000180a-0000-1000-8000-00805f9b34fb',
+  '0000180f-0000-1000-8000-00805f9b34fb',
+  '00001811-0000-1000-8000-00805f9b34fb',
+]);
+
 const LAST_BT_STORAGE_KEY = 'cremastamp_last_bt_printer';
-const RECONNECT_BACKOFF_MS = [800, 1500, 3000, 5000, 8000, 12000];
+const RECONNECT_BACKOFF_MS = [1000, 1800, 3000, 4500, 6000, 8000, 8000, 8000];
 const HEALTH_CHECK_INTERVAL_MS = 10_000;
+const BLE_MIN_INTER_JOB_GAP_IOS_MS = 1200;
+const BLE_MIN_INTER_JOB_GAP_MS = 950;
+const BLE_DISCONNECT_SETTLE_MS = 450;
 
 let btDevice: BleDeviceLike | null = null;
 let btCharacteristic: BleCharacteristicLike | null = null;
-let btPreferWriteWithResponse = false;
+let btServiceUuid = '';
+let btCharUuid = '';
+let btInitializedOnce = false;
+let btForceWriteWithoutResponse = false;
 let userDisconnectedBt = false;
 let btReconnecting = false;
 let btReconnectTimer: number | null = null;
 let btReconnectAttempt = 0;
 let btReconnectPromise: Promise<boolean> | null = null;
 let btLastError = '';
+let btLastDisconnectAt = 0;
+let btLastJobFinishedAt = 0;
 let btWakeListenersBound = false;
 let btHealthTimer: number | null = null;
 let btAutoRestoreAttempted = false;
@@ -348,8 +375,32 @@ function canUseGetDevices(): boolean {
 }
 
 async function discoverWritableCharacteristic(
-  server: BleServerLike
-): Promise<BleCharacteristicLike | null> {
+  server: BleServerLike,
+  preferredServiceUuid = '',
+  preferredCharUuid = ''
+): Promise<{ characteristic: BleCharacteristicLike; serviceUuid: string; charUuid: string } | null> {
+  const norm = (u?: string) => String(u || '').toLowerCase();
+
+  // Fast path on reconnect: try the exact service & characteristic that already worked
+  if (preferredServiceUuid && server.getPrimaryService) {
+    try {
+      const svc = await server.getPrimaryService(preferredServiceUuid);
+      const chars = await svc.getCharacteristics();
+      const exact = preferredCharUuid
+        ? chars.find((c) => norm(c.uuid) === norm(preferredCharUuid) && (c.properties?.write || c.properties?.writeWithoutResponse))
+        : null;
+      if (exact) {
+        return {
+          characteristic: exact,
+          serviceUuid: norm(svc.uuid || preferredServiceUuid),
+          charUuid: norm(exact.uuid),
+        };
+      }
+    } catch {
+      // Fall through to full scan
+    }
+  }
+
   // Some iOS Bluefy builds need explicit per-UUID lookup if getPrimaryServices() returns empty or fails
   let services: BleServiceLike[] = [];
   try {
@@ -359,7 +410,7 @@ async function discoverWritableCharacteristic(
   }
 
   if (services.length === 0 && server.getPrimaryService) {
-    for (const uuid of COMMON_BLE_SERVICES) {
+    for (const uuid of PRINTER_DATA_SERVICE_PRIORITY) {
       try {
         const svc = await server.getPrimaryService(uuid);
         if (svc) services.push(svc);
@@ -369,28 +420,54 @@ async function discoverWritableCharacteristic(
     }
   }
 
-  let writable: BleCharacteristicLike | null = null;
-  let fallbackWritable: BleCharacteristicLike | null = null;
+  // Filter out standard metadata/system services so we never write to Device Info / Battery / Generic Access
+  const dataServices = services.filter((s) => !IGNORED_BLE_SERVICES.has(norm(s.uuid)));
+  const pool = dataServices.length > 0 ? dataServices : services;
 
-  for (const svc of services) {
+  // Score candidates strictly:
+  //   1. Known thermal printer data service > unknown custom service
+  //   2. `write` (WITH response / hardware ACK flow control!) > `writeWithoutResponse` (no flow control!)
+  let best: {
+    score: number;
+    characteristic: BleCharacteristicLike;
+    serviceUuid: string;
+    charUuid: string;
+  } | null = null;
+
+  for (const svc of pool) {
+    const svcUuid = norm(svc.uuid);
+    const priorityIdx = PRINTER_DATA_SERVICE_PRIORITY.indexOf(svcUuid);
+    const svcScore = priorityIdx >= 0 ? (PRINTER_DATA_SERVICE_PRIORITY.length - priorityIdx) * 10 : 1;
     try {
       const chars = await svc.getCharacteristics();
       for (const c of chars) {
-        if (c.properties?.writeWithoutResponse && !writable) {
-          writable = c;
-          break;
-        }
-        if (c.properties?.write && !fallbackWritable) {
-          fallbackWritable = c;
+        const canWrite = Boolean(c.properties?.write);
+        const canNoResp = Boolean(c.properties?.writeWithoutResponse);
+        if (!canWrite && !canNoResp) continue;
+        // Prefer flow-controlled `write` (ACK) strongly over `writeWithoutResponse`
+        // to stop cheap 58mm printers from overflowing their buffer and dropping on Bill #2!
+        const modeScore = canWrite && canNoResp ? 6 : canWrite ? 5 : 2;
+        const score = svcScore + modeScore;
+        if (!best || score > best.score) {
+          best = {
+            score,
+            characteristic: c,
+            serviceUuid: svcUuid,
+            charUuid: norm(c.uuid),
+          };
         }
       }
-      if (writable) break;
     } catch {
-      // Ignore unreadable GATT service (e.g., generic access)
+      // Ignore unreadable GATT service
     }
   }
 
-  return writable || fallbackWritable;
+  if (!best) return null;
+  return {
+    characteristic: best.characteristic,
+    serviceUuid: best.serviceUuid,
+    charUuid: best.charUuid,
+  };
 }
 
 function attachDisconnectListener(device: BleDeviceLike) {
@@ -399,6 +476,8 @@ function attachDisconnectListener(device: BleDeviceLike) {
   device.addEventListener?.('gattserverdisconnected', () => {
     if (btDevice !== device) return;
     btCharacteristic = null;
+    btInitializedOnce = false;
+    btLastDisconnectAt = Date.now();
     if (userDisconnectedBt) {
       notifyListeners();
       return;
@@ -478,7 +557,10 @@ async function tryAutoRestoreBluetoothPrinter(): Promise<void> {
   await reconnectBluetoothDeviceInternal(true);
 }
 
-async function reconnectBluetoothDeviceInternal(silent = false): Promise<boolean> {
+async function reconnectBluetoothDeviceInternal(
+  silent = false,
+  forceResetLink = false
+): Promise<boolean> {
   if (btReconnectPromise) return btReconnectPromise;
 
   const task = async (): Promise<boolean> => {
@@ -496,14 +578,49 @@ async function reconnectBluetoothDeviceInternal(silent = false): Promise<boolean
     notifyListeners();
 
     try {
-      const server = await target.gatt.connect();
-      const chosen = await discoverWritableCharacteristic(server);
-      if (!chosen) {
+      // Tear down a stale/half-open link explicitly so Chrome/Bluefy allocates a clean GATT channel
+      if (forceResetLink && target.gatt.connected) {
+        try {
+          target.gatt.disconnect();
+        } catch {
+          // ignore
+        }
+        btLastDisconnectAt = Date.now();
+      }
+
+      // Let the printer's BLE radio finish resetting after a disconnect before reconnecting
+      const sinceDrop = Date.now() - btLastDisconnectAt;
+      if (sinceDrop < BLE_DISCONNECT_SETTLE_MS) {
+        await new Promise((resolve) => setTimeout(resolve, BLE_DISCONNECT_SETTLE_MS - sinceDrop));
+      }
+
+      let server: BleServerLike | null = null;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          server = await target.gatt.connect();
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 400));
+          }
+        }
+      }
+      if (!server) {
+        throw lastErr || new Error('Bluetooth GATT reconnect failed.');
+      }
+
+      const found = await discoverWritableCharacteristic(server, btServiceUuid, btCharUuid);
+      if (!found) {
         throw new Error(
           'Reconnected, but no writable thermal printer characteristic was found.'
         );
       }
-      btCharacteristic = chosen;
+      btCharacteristic = found.characteristic;
+      btServiceUuid = found.serviceUuid;
+      btCharUuid = found.charUuid;
+      btInitializedOnce = false;
       btReconnectAttempt = 0;
       btLastError = '';
       clearReconnectTimer();
@@ -582,8 +699,8 @@ export async function connectBluetoothPrinter(): Promise<ActivePrinterState> {
     throw formatHardwareError(err, 'Bluetooth');
   }
 
-  const chosen = await discoverWritableCharacteristic(server);
-  if (!chosen) {
+  const found = await discoverWritableCharacteristic(server);
+  if (!found) {
     try {
       if (device !== btDevice) device.gatt.disconnect();
     } catch {
@@ -617,9 +734,12 @@ export async function connectBluetoothPrinter(): Promise<ActivePrinterState> {
   btReconnectAttempt = 0;
   btReconnecting = false;
   btLastError = '';
-  btPreferWriteWithResponse = false;
+  btForceWriteWithoutResponse = false;
+  btInitializedOnce = false;
   btDevice = device;
-  btCharacteristic = chosen;
+  btCharacteristic = found.characteristic;
+  btServiceUuid = found.serviceUuid;
+  btCharUuid = found.charUuid;
   saveLastBtMeta(device);
   attachDisconnectListener(device);
   bindWakeListeners();
@@ -689,7 +809,10 @@ export async function disconnectPrinter(): Promise<void> {
   btReconnectAttempt = 0;
   btReconnecting = false;
   btLastError = '';
-  btPreferWriteWithResponse = false;
+  btForceWriteWithoutResponse = false;
+  btInitializedOnce = false;
+  btServiceUuid = '';
+  btCharUuid = '';
 
   if (btDevice?.gatt?.connected) {
     try {
@@ -779,17 +902,16 @@ function center32(text: string): string {
   return `${' '.repeat(pad)}${clean}`;
 }
 
-function buildEscPosPacket(lines: string[]): Uint8Array {
+function buildEscPosBody(lines: string[]): Uint8Array {
   const encoder = new TextEncoder();
-  const init = new Uint8Array([0x1b, 0x40]); // ESC @ initialize
-  const body = encoder.encode(`${lines.map((l) => toAsciiReceiptText(l)).join('\n')}\n\n\n\n`);
-  const cut = new Uint8Array([0x1d, 0x56, 0x41, 0x03]); // GS V partial cut
+  // Raw ASCII receipt body + 4 blank tear-off lines.
+  // We deliberately DO NOT embed GS V cutter bytes or repeated ESC @ resets here —
+  // sendBytesToConnectedPrinter adds ESC @ only once per BLE connection and GS V only on USB!
+  return encoder.encode(`${lines.map((l) => toAsciiReceiptText(l)).join('\n')}\n\n\n\n`);
+}
 
-  const full = new Uint8Array(init.length + body.length + cut.length);
-  full.set(init, 0);
-  full.set(body, init.length);
-  full.set(cut, init.length + body.length);
-  return full;
+function buildEscPosPacket(lines: string[]): Uint8Array {
+  return buildEscPosBody(lines);
 }
 
 function encodeEscPosKot(order: Order, cafe: Cafe): Uint8Array {
@@ -1257,61 +1379,134 @@ function printThermalHtmlSheet(title: string, htmlSections: string): boolean {
   }
 }
 
-async function writeSingleBleChunk(
-  slice: Uint8Array<ArrayBuffer>,
-  allowReconnect = true
-): Promise<boolean> {
-  const attemptWrite = async (char: BleCharacteristicLike): Promise<void> => {
-    const canNoResp = Boolean(
-      char.properties?.writeWithoutResponse && char.writeValueWithoutResponse
-    );
-    const canWithResp = Boolean(char.properties?.write);
-    if (!btPreferWriteWithResponse && canNoResp && char.writeValueWithoutResponse) {
-      await char.writeValueWithoutResponse(slice);
-    } else if (canWithResp) {
-      await char.writeValue(slice);
-    } else if (char.writeValueWithoutResponse) {
-      await char.writeValueWithoutResponse(slice);
+async function writeBleBytesWithFlowControl(
+  char: BleCharacteristicLike,
+  slice: Uint8Array<ArrayBuffer>
+): Promise<'with-response' | 'no-response'> {
+  const canWithResp = Boolean(char.properties?.write);
+  const canNoResp = Boolean(
+    char.properties?.writeWithoutResponse && char.writeValueWithoutResponse
+  );
+
+  // ALWAYS prefer flow-controlled write-with-response (hardware ACK per 20-byte chunk)
+  // so cheap 58mm printers never overflow their RX buffer on the 2nd bill!
+  if (!btForceWriteWithoutResponse && canWithResp) {
+    if (typeof char.writeValueWithResponse === 'function') {
+      await char.writeValueWithResponse(slice);
     } else {
       await char.writeValue(slice);
     }
-  };
+    return 'with-response';
+  }
+  if (canNoResp && char.writeValueWithoutResponse) {
+    await char.writeValueWithoutResponse(slice);
+    return 'no-response';
+  }
+  await char.writeValue(slice);
+  return 'with-response';
+}
 
+async function writeSingleBleChunk(
+  slice: Uint8Array<ArrayBuffer>,
+  allowReconnect = true
+): Promise<'with-response' | 'no-response' | null> {
   try {
     if (!btCharacteristic || !btDevice?.gatt?.connected) {
       throw new Error('GATT disconnected');
     }
-    await attemptWrite(btCharacteristic);
-    return true;
-  } catch {
-    // First retry: switch to writeWithResponse if supported (fixes cheap printers dropping no-response bursts)
-    if (btCharacteristic?.properties?.write && btDevice?.gatt?.connected && !btPreferWriteWithResponse) {
+    return await writeBleBytesWithFlowControl(btCharacteristic, slice);
+  } catch (err) {
+    const errName = (err as { name?: string })?.name || '';
+    const errMsg = err instanceof Error ? err.message.toLowerCase() : '';
+    // Only fall back to writeWithoutResponse if the printer genuinely rejects writeWithResponse
+    if (
+      !btForceWriteWithoutResponse &&
+      btCharacteristic?.properties?.writeWithoutResponse &&
+      btCharacteristic.writeValueWithoutResponse &&
+      btDevice?.gatt?.connected &&
+      (errName === 'NotSupportedError' || errMsg.includes('not supported'))
+    ) {
       try {
-        btPreferWriteWithResponse = true;
+        btForceWriteWithoutResponse = true;
         await new Promise((resolve) => setTimeout(resolve, 40));
-        await btCharacteristic.writeValue(slice);
-        return true;
+        await btCharacteristic.writeValueWithoutResponse(slice);
+        return 'no-response';
       } catch {
-        // Fall through to full reconnect retry
+        // Fall through to reconnect
       }
     }
 
-    if (!allowReconnect || userDisconnectedBt) return false;
+    if (!allowReconnect || userDisconnectedBt) return null;
 
-    const reconnected = await reconnectBluetoothDeviceInternal(true);
-    if (!reconnected || !btCharacteristic || !btDevice?.gatt?.connected) return false;
+    // Force-reset the GATT channel if Chrome/Bluefy left a stale handle reporting connected=true
+    const reconnected = await reconnectBluetoothDeviceInternal(true, true);
+    if (!reconnected || !btCharacteristic || !btDevice?.gatt?.connected) return null;
     try {
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      await attemptWrite(btCharacteristic);
-      return true;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return await writeBleBytesWithFlowControl(btCharacteristic, slice);
     } catch {
-      return false;
+      return null;
     }
   }
 }
 
+function buildUsbEscPosBytes(bodyBytes: Uint8Array): Uint8Array {
+  const init = new Uint8Array([0x1b, 0x40]); // ESC @ initialize
+  const cut = new Uint8Array([0x1d, 0x56, 0x41, 0x03]); // GS V partial cut (USB desktop printers)
+  const full = new Uint8Array(init.length + bodyBytes.length + cut.length);
+  full.set(init, 0);
+  full.set(bodyBytes, init.length);
+  full.set(cut, init.length + bodyBytes.length);
+  return full;
+}
+
+async function streamBodyToBle(bodyBytes: Uint8Array): Promise<boolean> {
+  const onIos = isIosDevice();
+  const minGap = onIos ? BLE_MIN_INTER_JOB_GAP_IOS_MS : BLE_MIN_INTER_JOB_GAP_MS;
+  const elapsed = Date.now() - btLastJobFinishedAt;
+  if (btLastJobFinishedAt > 0 && elapsed < minGap) {
+    // Let the printer's thermal head finish draining the previous bill before sending Bill #2!
+    await new Promise((resolve) => setTimeout(resolve, minGap - elapsed));
+  }
+
+  // Send ESC @ init ONLY once per live BLE connection, with an 80ms settle pause
+  // (repeated ESC @ resets while a 58mm printer is still busy trigger random disconnects!)
+  if (!btInitializedOnce) {
+    const initChunk = new Uint8Array([0x1b, 0x40]);
+    const initMode = await writeSingleBleChunk(initChunk, true);
+    if (!initMode) return false;
+    btInitializedOnce = true;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }
+
+  // Universal BLE ATT safe packet size (20 bytes) prevents MTU truncation & RX overflow on ALL 58mm printers
+  const chunkSize = 20;
+  for (let i = 0; i < bodyBytes.length; i += chunkSize) {
+    const slice = new Uint8Array(bodyBytes.slice(i, i + chunkSize));
+    const mode = await writeSingleBleChunk(slice, i === 0);
+    if (!mode) {
+      // If chunk 0 failed due to a stale link, writeSingleBleChunk already tried force-reconnecting.
+      return false;
+    }
+    if (i + chunkSize < bodyBytes.length) {
+      const pauseMs =
+        mode === 'with-response'
+          ? onIos
+            ? 15
+            : 12
+          : onIos
+          ? 45
+          : 35;
+      await new Promise((resolve) => setTimeout(resolve, pauseMs));
+    }
+  }
+
+  btLastJobFinishedAt = Date.now();
+  return true;
+}
+
 async function sendBytesToConnectedPrinter(
-  bytes: Uint8Array,
+  bodyBytes: Uint8Array,
   configuredMode: PrinterMode = 'none'
 ): Promise<'bluetooth' | 'usb' | null> {
   const runJob = async (): Promise<'bluetooth' | 'usb' | null> => {
@@ -1325,25 +1520,20 @@ async function sendBytesToConnectedPrinter(
       }
       if (!(btDevice?.gatt?.connected && btCharacteristic)) return null;
 
-      // Buffer-safe BLE packet sizing prevents cheap 2-inch printers from overflowing & disconnecting
-      const onIos = isIosDevice();
-      const chunkSize = onIos ? 20 : 64;
-      const pauseMs = onIos ? 30 : 22;
-
-      for (let i = 0; i < bytes.length; i += chunkSize) {
-        const slice = bytes.slice(i, i + chunkSize);
-        const ok = await writeSingleBleChunk(slice, true);
-        if (!ok) return null;
-        if (i + chunkSize < bytes.length && bytes.length > chunkSize) {
-          await new Promise((resolve) => setTimeout(resolve, pauseMs));
+      let ok = await streamBodyToBle(bodyBytes);
+      if (!ok && !userDisconnectedBt && btDevice) {
+        // One full clean reconnect + complete job retry before ever falling back to PDF!
+        const reconnected = await reconnectBluetoothDeviceInternal(true, true);
+        if (reconnected) {
+          ok = await streamBodyToBle(bodyBytes);
         }
       }
-      return 'bluetooth';
+      return ok ? 'bluetooth' : null;
     };
 
     const tryUsb = async (): Promise<'usb' | null> => {
       if (!(usbDevice?.opened && usbEndpointNumber !== null)) return null;
-      await usbDevice.transferOut(usbEndpointNumber, new Uint8Array(bytes));
+      await usbDevice.transferOut(usbEndpointNumber, new Uint8Array(buildUsbEscPosBytes(bodyBytes)));
       return 'usb';
     };
 
@@ -1407,21 +1597,44 @@ export async function printBillAndKotSmart(
   kotMethod: 'bluetooth' | 'usb' | 'airprint' | 'pdf';
 }> {
   const billBytes = encodeEscPosBill(order, cafe, settings);
-  const billHw = await sendBytesToConnectedPrinter(billBytes, settings?.printerMode || 'none');
+  const kotBytes = encodeEscPosKot(order, cafe);
 
-  if (billHw) {
-    // Pause slightly between Bill and KOT jobs so BLE/USB printer buffers never merge or drop bytes
-    await new Promise((resolve) => setTimeout(resolve, isIosDevice() ? 300 : 180));
-    const kotBytes = encodeEscPosKot(order, cafe);
-    const kotHw = await sendBytesToConnectedPrinter(kotBytes, settings?.printerMode || 'none');
-    if (kotHw) {
-      return { billMethod: billHw, kotMethod: kotHw };
+  // On Bluetooth printers, combine Bill + clean tear-off gap + KOT into ONE single BLE stream!
+  // This prevents a second back-to-back reset/burst from overflowing cheap 58mm printer buffers.
+  const dividerBytes = new TextEncoder().encode('--------------------------------\n\n\n');
+  const combinedBytes = new Uint8Array(
+    billBytes.length + dividerBytes.length + kotBytes.length
+  );
+  combinedBytes.set(billBytes, 0);
+  combinedBytes.set(dividerBytes, billBytes.length);
+  combinedBytes.set(kotBytes, billBytes.length + dividerBytes.length);
+
+  const configuredMode = settings?.printerMode || 'none';
+  const hasActiveOrSavedBt =
+    Boolean(btDevice) ||
+    (configuredMode === 'bluetooth' && Boolean(readLastBtMeta()) && canUseGetDevices());
+
+  if (configuredMode !== 'usb' && hasActiveOrSavedBt) {
+    const combinedHw = await sendBytesToConnectedPrinter(combinedBytes, configuredMode);
+    if (combinedHw) {
+      return { billMethod: combinedHw, kotMethod: combinedHw };
     }
-    if (isIosDevice() && printThermalHtmlSheet(`KOT-${order.kotNumber || order.orderNumber}`, buildKotHtmlFragment(order, cafe))) {
-      return { billMethod: billHw, kotMethod: 'airprint' };
+  } else {
+    const billHw = await sendBytesToConnectedPrinter(billBytes, configuredMode);
+    if (billHw) {
+      if (billHw === 'usb') {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      const kotHw = await sendBytesToConnectedPrinter(kotBytes, configuredMode);
+      if (kotHw) {
+        return { billMethod: billHw, kotMethod: kotHw };
+      }
+      if (isIosDevice() && printThermalHtmlSheet(`KOT-${order.kotNumber || order.orderNumber}`, buildKotHtmlFragment(order, cafe))) {
+        return { billMethod: billHw, kotMethod: 'airprint' };
+      }
+      printThermalKot(order, cafe);
+      return { billMethod: billHw, kotMethod: 'pdf' };
     }
-    printThermalKot(order, cafe);
-    return { billMethod: billHw, kotMethod: 'pdf' };
   }
 
   // On iOS Safari/Chrome without Bluefy BLE, combine Bill + KOT into ONE 2-page print sheet
